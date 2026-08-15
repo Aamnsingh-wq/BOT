@@ -1,6 +1,7 @@
 import threading
 import asyncio
 from config import _FLASK_AVAILABLE
+from core.database import load_orders
 
 if _FLASK_AVAILABLE:
     from flask import Flask as _Flask, request as _flask_req, jsonify as _jsonify
@@ -117,9 +118,21 @@ def _build_webhook_app() -> "_Flask":
     @app.route("/health", methods=["GET"])
     def health():
         """Simple liveness probe — useful for uptime monitors."""
+        from core.bot import bot
         return _jsonify({"status": "ok", "bot_ready": bot.is_ready()}), 200
 
     return app
+
+
+# Placeholder implementations for webhook functions
+async def _auto_deliver(order_id: str, tx_hash: str, coin: str):
+    """Placeholder for auto-delivery logic — should be implemented in autobuy cog."""
+    print(f"[webhook] Placeholder _auto_deliver called for order {order_id}")
+
+
+async def _webhook_no_order_alert(coin: str, amount: float, address: str, tx_hash: str):
+    """Placeholder for webhook alert — should be implemented in a logging service."""
+    print(f"[webhook] Placeholder alert: {coin} {amount} to {address} — no matching order")
 
 
 def _start_webhook_server() -> None:

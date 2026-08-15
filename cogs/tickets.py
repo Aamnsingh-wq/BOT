@@ -11,7 +11,8 @@ from config import (
 )
 from core.database import (
     load_data, save_data, load_exchange_rates, save_exchange_rates,
-    _accounts, _find_account, _set_account, _remove_account, _ltc_usd_price
+    _accounts, _find_account, _set_account, _remove_account, _ltc_usd_price,
+    _pending_vouches
 )
 
 class AddUserModal(discord.ui.Modal, title="Add Member to Ticket"):

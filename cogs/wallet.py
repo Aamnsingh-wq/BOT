@@ -11,7 +11,7 @@ import aiohttp
 from config import PREFIX, LOG_CH_ID, STAFF_ROLE_ID
 from core.database import (
     load_data, save_data, _accounts, _find_account, _set_account,
-    _remove_account, _ltc_usd_price
+    _remove_account, _ltc_usd_price, WALLETS, CURRENCY_INFO
 )
 
 class WalletDetailView(discord.ui.View):

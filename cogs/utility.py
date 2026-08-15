@@ -7,7 +7,7 @@ import asyncio
 import json
 import math
 from config import PREFIX, LOG_CH_ID, FEEDBACK_CH_ID, STAFF_ROLE_ID
-from core.database import load_data, save_data
+from core.database import load_data, save_data, _pending_vouches
 
 class HelpSelect(discord.ui.Select):
     def __init__(self, author_id: int):
@@ -630,9 +630,6 @@ async def dmall_cmd(ctx, *, message: str):
 
 VOUCH_CHANNEL_ID = 1464195077097259009
 VOUCH_ROLE_NAME  = "✅ Voucher"   # temporary role — auto-created if missing
-
-# in-memory: ticket_channel_id → {format, seller_id, client_id}
-_pending_vouches: dict[int, dict] = {}
 
 
 # ── helpers ───────────────────────────────────────────────────────────────

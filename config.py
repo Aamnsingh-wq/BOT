@@ -37,22 +37,22 @@ except ImportError:
 
 from os import environ
 
-TOKEN = environ.get("BOT_TOKEN")
-PREFIX           = ","
+TOKEN = environ.get("DISCORD_TOKEN") or environ.get("BOT_TOKEN")
+PREFIX = environ.get("BOT_PREFIX", ",")
 
-TRANSCRIPT_CH_ID = 1465802103644491907
-LOG_CH_ID        = 1488962351964098753
-FEEDBACK_CH_ID   = 1488951988434767925
-VOUCH_CH_ID      = 1464195077097259009
-STAFF_ROLE_ID    = 1486698029489848422   # seller role — buying tickets
-AUTOBUY_STAFF_ROLE_ID = 1463782237727363257   # autobuy staff — manual delivery / UPI
-EXCHANGER_ROLE_ID = 1515343774111236166  # exchanger role — exchange tickets only
-PROOFS_CH_ID          = 1464258526343073945   # proofs / screenshots channel
-VOUCHER_ROLE_ID       = 1509176978719248459   # permanent voucher role (added on Vouch Now)
+TRANSCRIPT_CH_ID = int(environ.get("TRANSCRIPT_CH_ID", "1465802103644491907") or 0)
+LOG_CH_ID = int(environ.get("LOG_CH_ID", "1488962351964098753") or 0)
+FEEDBACK_CH_ID = int(environ.get("FEEDBACK_CH_ID", "1488951988434767925") or 0)
+VOUCH_CH_ID = int(environ.get("VOUCH_CH_ID", "1464195077097259009") or 0)
+STAFF_ROLE_ID = int(environ.get("STAFF_ROLE_ID", "1486698029489848422") or 0)
+AUTOBUY_STAFF_ROLE_ID = int(environ.get("AUTOBUY_STAFF_ROLE_ID", "1463782237727363257") or 0)
+EXCHANGER_ROLE_ID = int(environ.get("EXCHANGER_ROLE_ID", "1515343774111236166") or 0)
+PROOFS_CH_ID = int(environ.get("PROOFS_CH_ID", "1464258526343073945") or 0)
+VOUCHER_ROLE_ID = int(environ.get("VOUCHER_ROLE_ID", "1509176978719248459") or 0)
 # Set this to a server ID to restrict AutoBuy to that server only.
 # 0 means AutoBuy works in every server where the bot is installed.
-AUTOBUY_AUTHORIZED_GUILD_ID = 0
-TICKET_CATEGORY  = "╰── 「 ✦ ʙᴜʏ ᴛɪᴄᴋᴇᴛs ✦ 」──╮"
+AUTOBUY_AUTHORIZED_GUILD_ID = int(environ.get("AUTOBUY_AUTHORIZED_GUILD_ID", "0") or 0)
+TICKET_CATEGORY = environ.get("TICKET_CATEGORY", "╰── 「 ✦ ʙᴜʏ ᴛɪᴄᴋᴇᴛs ✦ 」──╮")
 
 DATA_FILE           = "data.json"
 GIVEAWAY_FILE       = "giveaways.json"

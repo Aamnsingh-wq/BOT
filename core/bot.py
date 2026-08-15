@@ -1,14 +1,76 @@
 import os
 import sys
 import asyncio
+import datetime
 import traceback
+import io
+import time as _time
+import aiohttp
 import discord
 from discord.ext import commands, tasks
-from config import PREFIX, TOKEN
-from core.database import _resolve_custom_emojis
+from config import (
+    PREFIX, TOKEN, LOG_CH_ID, STAFF_ROLE_ID, TRANSCRIPT_CH_ID,
+    FEEDBACK_CH_ID, VOUCH_CH_ID
+)
+from core.database import _resolve_custom_emojis, load_data, save_data, C, _pending_vouches, _seen_tx, _AUTOBUY_SHOP_VIEW_REGISTERED
+
+# Forward declarations - these are imported after cogs are loaded
+TicketOpenView = None
+TicketControlView = None
+AutoBuyPayView = None
+AutoBuyShopView = None
+_ProofRequestView = None
+GiveawayView = None
+DMFeedbackView = None
+VouchClientView = None
+_VouchStartView = None
+ExchangeDoneConfirmView = None
+VerifyCog = None
+giveaway_loop = None
+payment_watcher = None
+cache_invites = None
 
 intents = discord.Intents.all()
 bot = commands.Bot(command_prefix=PREFIX, intents=intents, help_command=None)
+
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+#  CIRCUIT BREAKER STATE (for blockchain API health monitoring)
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+_API_FAIL_COUNT: dict[str, int] = {}
+_API_DEAD_UNTIL: dict[str, float] = {}
+_CIRCUIT_COOLDOWN: float = 60.0
+_CIRCUIT_THRESHOLD: int = 3
+
+def _circuit_ok(name: str) -> bool:
+    """Return True if the circuit breaker allows a call to this API."""
+    until = _API_DEAD_UNTIL.get(name, 0.0)
+    if until == 0.0:
+        return True
+    if _time.time() > until:
+        _API_DEAD_UNTIL.pop(name, None)
+        _API_FAIL_COUNT.pop(name, None)
+        return True
+    return False
+
+def _circuit_fail(name: str) -> None:
+    """Record a failure; trip breaker after threshold consecutive failures."""
+    count = _API_FAIL_COUNT.get(name, 0) + 1
+    _API_FAIL_COUNT[name] = count
+    if count >= _CIRCUIT_THRESHOLD:
+        _API_DEAD_UNTIL[name] = _time.time() + _CIRCUIT_COOLDOWN
+        print(f"⚡ circuit breaker TRIPPED for '{name}' — pausing for {int(_CIRCUIT_COOLDOWN)}s")
+
+def _circuit_success(name: str) -> None:
+    """Record a success; reset the failure counter for this API."""
+    _API_FAIL_COUNT.pop(name, None)
+    _API_DEAD_UNTIL.pop(name, None)
+
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+#  SHARED STATE
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+VOUCH_CHANNEL_ID = VOUCH_CH_ID  # Alias for consistency with cogs
 
 _MANAGED_LOOPS = []
 
@@ -167,50 +229,86 @@ async def close_ticket(channel: discord.TextChannel, closed_by, guild: discord.G
 
 @bot.event
 async def on_ready():
-    bot.add_view(TicketOpenView())
-    bot.add_view(TicketControlView())
-    bot.add_view(AutoBuyPayView())
-    global _AUTOBUY_SHOP_VIEW_REGISTERED
-    if not _AUTOBUY_SHOP_VIEW_REGISTERED:
-        bot.add_view(AutoBuyShopView([]))
-        _AUTOBUY_SHOP_VIEW_REGISTERED = True
-    bot.add_view(_ProofRequestView(0, "", "", 0))
-    bot.add_view(GiveawayView())
-    bot.add_view(DMFeedbackView())
-    bot.add_view(VouchClientView())
-    bot.add_view(_VouchStartView())
-    bot.add_view(ExchangeDoneConfirmView())
-    # -- Load VerifyCog (inlined -- no separate file needed) ---------------
-    if not bot.cogs.get("VerifyCog"):
-        try:
-            await bot.add_cog(VerifyCog(bot))
-            print("\u2705  VerifyCog loaded")
-        except Exception as _ve:
-            print(f"\u26a0\ufe0f  VerifyCog failed to load: {_ve!r}")
-    # Guard against double-start on Discord reconnects
-    if not giveaway_loop.is_running():
-        giveaway_loop.start()
-    if not payment_watcher.is_running():
-        payment_watcher.start()
-    if not status_guard.is_running():
-        status_guard.start()
-    if not api_health_monitor.is_running():
-        api_health_monitor.start()
-    if not autobuy_vouch_reminder.is_running():
-        autobuy_vouch_reminder.start()
+    try:
+        # Add persistent views — these are now available after cogs loaded
+        if TicketOpenView is not None:
+            bot.add_view(TicketOpenView())
+        if TicketControlView is not None:
+            bot.add_view(TicketControlView())
+        if AutoBuyPayView is not None:
+            bot.add_view(AutoBuyPayView())
+        if AutoBuyShopView is not None:
+            global _AUTOBUY_SHOP_VIEW_REGISTERED
+            if not _AUTOBUY_SHOP_VIEW_REGISTERED:
+                bot.add_view(AutoBuyShopView([]))
+                _AUTOBUY_SHOP_VIEW_REGISTERED = True
+        if _ProofRequestView is not None:
+            bot.add_view(_ProofRequestView(0, "", "", 0))
+        if GiveawayView is not None:
+            bot.add_view(GiveawayView())
+        if DMFeedbackView is not None:
+            bot.add_view(DMFeedbackView())
+        if VouchClientView is not None:
+            bot.add_view(VouchClientView())
+        if _VouchStartView is not None:
+            bot.add_view(_VouchStartView())
+        if ExchangeDoneConfirmView is not None:
+            bot.add_view(ExchangeDoneConfirmView())
+    except Exception as e:
+        print(f"⚠️  Error adding persistent views: {e}")
+        traceback.print_exc()
+    
+    # Load VerifyCog if not already loaded
+    if VerifyCog is not None:
+        if not bot.cogs.get("VerifyCog"):
+            try:
+                await bot.add_cog(VerifyCog(bot))
+                print("✅  VerifyCog loaded")
+            except Exception as _ve:
+                print(f"⚠️  VerifyCog failed to load: {_ve!r}")
+    
+    # Start background task loops if they're available
+    try:
+        if giveaway_loop is not None and not giveaway_loop.is_running():
+            giveaway_loop.start()
+        if payment_watcher is not None and not payment_watcher.is_running():
+            payment_watcher.start()
+        if not status_guard.is_running():
+            status_guard.start()
+        if not api_health_monitor.is_running():
+            api_health_monitor.start()
+        if not autobuy_vouch_reminder.is_running():
+            autobuy_vouch_reminder.start()
+    except Exception as e:
+        print(f"⚠️  Error starting loops: {e}")
+        traceback.print_exc()
+    
     # Register all loops with the watchdog and start it
     global _MANAGED_LOOPS
-    _MANAGED_LOOPS = [giveaway_loop, payment_watcher, status_guard, api_health_monitor, autobuy_vouch_reminder]
+    _MANAGED_LOOPS = [
+        loop for loop in [giveaway_loop, payment_watcher, status_guard, api_health_monitor, autobuy_vouch_reminder]
+        if loop is not None
+    ]
     if not loop_watchdog.is_running():
         loop_watchdog.start()
-    for guild in bot.guilds:
-        await cache_invites(guild)
+    
+    # Cache invites for all guilds
+    try:
+        for guild in bot.guilds:
+            try:
+                await cache_invites(guild)
+            except Exception as e:
+                print(f"⚠️  Failed to cache invites for {guild.name}: {e}")
+    except Exception as e:
+        print(f"⚠️  Error caching invites: {e}")
+    
     # Global sync (works in bot DMs + shows after ~1 hr in servers)
     try:
         synced = await bot.tree.sync()
         print(f"✅  Global sync: {len(synced)} slash command(s)")
     except Exception as e:
         print(f"⚠️  Global sync failed: {e}")
+    
     # Per-guild sync — commands appear INSTANTLY in every server
     guild_ok = 0
     for guild in bot.guilds:
@@ -481,6 +579,12 @@ async def _loop_watchdog_error(exc: BaseException):
 
 
 async def load_all_cogs():
+    """Load all cogs from the cogs directory and import their top-level exports."""
+    global TicketOpenView, TicketControlView, AutoBuyPayView, AutoBuyShopView
+    global _ProofRequestView, GiveawayView, DMFeedbackView, VouchClientView
+    global _VouchStartView, ExchangeDoneConfirmView, VerifyCog
+    global giveaway_loop, payment_watcher, cache_invites
+    
     cogs_dir = os.path.join(os.path.dirname(os.path.dirname(__file__)), "cogs")
     for filename in os.listdir(cogs_dir):
         if filename.endswith(".py") and not filename.startswith("__"):
@@ -491,3 +595,76 @@ async def load_all_cogs():
             except Exception as e:
                 print(f"❌ Failed to load extension {cog_name}: {e}")
                 traceback.print_exc()
+    
+    # ── Import View classes and other exports from loaded cogs ──────────────
+    try:
+        from cogs.tickets import TicketOpenView as _TOV, TicketControlView as _TCV, ExchangeDoneConfirmView as _EDCV
+        TicketOpenView = _TOV
+        TicketControlView = _TCV
+        ExchangeDoneConfirmView = _EDCV
+    except ImportError as e:
+        print(f"⚠️  Failed to import ticket views: {e}")
+    
+    try:
+        from cogs.autobuy import AutoBuyPayView as _ABPV, AutoBuyShopView as _ABSV
+        AutoBuyPayView = _ABPV
+        AutoBuyShopView = _ABSV
+    except ImportError as e:
+        print(f"⚠️  Failed to import autobuy views: {e}")
+    
+    try:
+        from cogs.vouch import _ProofRequestView as _PRV, VouchClientView as _VCV, _VouchStartView as _VSV
+        _ProofRequestView = _PRV
+        VouchClientView = _VCV
+        _VouchStartView = _VSV
+    except ImportError as e:
+        print(f"⚠️  Failed to import vouch views: {e}")
+    
+    try:
+        from cogs.giveaways import GiveawayView as _GV, giveaway_loop as _gl
+        GiveawayView = _GV
+        giveaway_loop = _gl
+    except ImportError as e:
+        print(f"⚠️  Failed to import giveaway views/loops: {e}")
+    
+    try:
+        from cogs.utility import DMFeedbackView as _DFV
+        DMFeedbackView = _DFV
+    except ImportError as e:
+        print(f"⚠️  Failed to import utility views: {e}")
+    
+    try:
+        from cogs.verification import VerifyCog as _VC
+        VerifyCog = _VC
+    except ImportError as e:
+        print(f"⚠️  Failed to import verification cog: {e}")
+    
+    try:
+        from cogs.autobuy import payment_watcher as _pw
+        payment_watcher = _pw
+    except ImportError as e:
+        print(f"⚠️  Failed to import payment_watcher: {e}")
+    
+    try:
+        from cogs.invites import cache_invites as _ci
+        cache_invites = _ci
+    except ImportError as e:
+        print(f"⚠️  Failed to import cache_invites: {e}")
+
+
+# Fallback implementation of cache_invites if import failed
+async def _fallback_cache_invites(guild: discord.Guild):
+    """Fallback implementation to cache guild invites."""
+    try:
+        invites = await guild.invites()
+        # Just cache the info, don't store anywhere specific
+        for inv in invites:
+            pass  # invites cached in memory by discord.py
+    except Exception:
+        pass
+
+
+# Use fallback if import failed
+if cache_invites is None:
+    async def cache_invites(guild: discord.Guild):
+        return await _fallback_cache_invites(guild)

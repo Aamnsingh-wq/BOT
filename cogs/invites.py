@@ -9,7 +9,7 @@ from core.database import load_data, save_data
 
 invites_cache = {}
 
-async def cache_invites(self, guild: discord.Guild):
+async def cache_invites(guild: discord.Guild):
     try:
         invites = await guild.invites()
         invites_cache[guild.id] = {inv.code: inv.uses for inv in invites}

@@ -14,11 +14,9 @@ from config import (
 from core.database import (
     load_data, save_data, load_stock, save_stock, load_orders, save_orders,
     _normalise_autobuy_product, _autobuy_products, _get_autobuy_seller_id,
-    _autobuy_vouch_format, _autobuy_seller_setup_note, gen_pid, _accounts
+    _autobuy_vouch_format, _autobuy_seller_setup_note, gen_pid, _accounts,
+    _pending_vouches, _AUTOBUY_SHOP_VIEW_REGISTERED
 )
-
-_pending_vouches = {}
-_AUTOBUY_SHOP_VIEW_REGISTERED = False
 
 class AddProductModal(discord.ui.Modal, title="➕  Add New Product"):
     p_name  = discord.ui.TextInput(label="Product Name",        placeholder="e.g. Netflix 4K Account")

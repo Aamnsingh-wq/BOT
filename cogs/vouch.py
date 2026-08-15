@@ -7,7 +7,7 @@ import asyncio
 import sqlite3
 import json
 from config import PREFIX, LOG_CH_ID, VOUCH_CH_ID, PROOFS_CH_ID, VOUCHER_ROLE_ID
-from core.database import load_data, save_data
+from core.database import load_data, save_data, _pending_vouches, WALLETS, CURRENCY_INFO, SP_LTC, SP_BTC, SP_USDT, SP_SOL, ISHU_LTC, ISHU_BTC, ISHU_USDT, ISHU_SOL, OWNER_LTC, OWNER_BTC, OWNER_USDT, OWNER_SOL
 
 class _ProofRequestView(discord.ui.View):
     """
@@ -217,38 +217,6 @@ async def vouchpanel_cmd(ctx):
 
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 #  OWNER WALLET ADDRESSES  (hardcoded — used by DM slash commands)
-# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-
-# ── sp (owner) ────────────────────────────────────────────────────────────
-SP_LTC  = "LW4VRWVkK95NWhaGNmDPcv35NWNMfG9u8G"
-SP_BTC  = "bc1q9nvlzv887fd2undwy52vcvmyj05d7e8dde0lj8"
-SP_USDT = "0x11702E198ef9554299dA23a0B6703198a4d7f62c"
-SP_SOL  = "EVfks1cD8HsnJiTpL3wQrrysr4jmnNpSTxrzhqbk1vi"
-
-# ── ishu (partner) ────────────────────────────────────────────────────────
-ISHU_LTC  = "LVhKLJHZriJqt3U6NpvWY15X2daGe9EDpR"
-ISHU_BTC  = "bc1qh2vqcjrzfu03vhkpy5r60aaptzl5f2tu87zmyz"
-ISHU_USDT = "0xe07abA9cE978E8237dAA082fF6B7CA20f0f13417"
-ISHU_SOL  = "2y1GVFwPGWafikG29zHkLH3Pbpd9Quy55QsyuXyacFFu"
-
-# backward-compat aliases (used by DM slash commands)
-OWNER_LTC  = SP_LTC
-OWNER_BTC  = SP_BTC
-OWNER_USDT = SP_USDT
-OWNER_SOL  = SP_SOL
-
-WALLETS = {
-    "sp":   {"LTC": SP_LTC,   "BTC": SP_BTC,   "USDT": SP_USDT,   "SOL": SP_SOL},
-    "ishu": {"LTC": ISHU_LTC, "BTC": ISHU_BTC, "USDT": ISHU_USDT, "SOL": ISHU_SOL},
-}
-
-CURRENCY_INFO = {
-    "LTC":  {"name": "Litecoin",   "emoji": "🪙",  "address": SP_LTC,  "color": 0xB8B8B8},
-    "BTC":  {"name": "Bitcoin",    "emoji": "₿",   "address": SP_BTC,  "color": 0xF7931A},
-    "USDT": {"name": "Tether USD", "emoji": "💵",  "address": SP_USDT, "color": 0x26A17B},
-    "SOL":  {"name": "Solana",     "emoji": "◎",   "address": SP_SOL,  "color": 0x9945FF},
-}
-
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 #  BLOCKCHAIN API HELPERS  (BTC · USDT/ETH · SOL · live prices)
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
