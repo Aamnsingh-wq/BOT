@@ -5,15 +5,19 @@ import io
 import asyncio
 import sqlite3
 import json
+import re
+import aiohttp
 from config import (
     PREFIX, TRANSCRIPT_CH_ID, STAFF_ROLE_ID, EXCHANGER_ROLE_ID,
-    TICKET_CATEGORY, LOG_CH_ID
+    TICKET_CATEGORY, LOG_CH_ID, TICKET_TYPES, TICKET_WELCOME, BANNER_GIF, P,
 )
 from core.database import (
     load_data, save_data, load_exchange_rates, save_exchange_rates,
     _accounts, _find_account, _set_account, _remove_account, _ltc_usd_price,
-    _pending_vouches
+    _pending_vouches, C,
 )
+from core.bot import close_ticket, build_transcript, send_log, try_dm, footer
+from utils.cog_shared import staff_check, mod_embed, register_module_commands
 
 class AddUserModal(discord.ui.Modal, title="Add Member to Ticket"):
     uid = discord.ui.TextInput(label="User ID", placeholder="Right-click a user → Copy ID")
@@ -1673,5 +1677,6 @@ def total_xp_for_level(level: int) -> int:
 
 
 
-async def setup(self, bot: commands.Bot):
+async def setup(bot: commands.Bot):
     await bot.add_cog(Tickets(bot))
+    register_module_commands(bot, globals())

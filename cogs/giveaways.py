@@ -6,6 +6,7 @@ import json
 import random
 from config import PREFIX, LOG_CH_ID, STAFF_ROLE_ID
 from core.database import load_giveaways, save_giveaways
+from utils.cog_shared import bot, C, P, footer, send_log, register_module_commands
 
 # ── Custom Animated Emojis ────────────────────────────────────────────────
 # Replace the 18-digit placeholder IDs with your real server emoji IDs.
@@ -1476,5 +1477,6 @@ async def ghelp_cmd(ctx):
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
 
-async def setup(self, bot: commands.Bot):
+async def setup(bot: commands.Bot):
     await bot.add_cog(Giveaways(bot))
+    register_module_commands(bot, globals())

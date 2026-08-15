@@ -6,6 +6,9 @@ import io
 import asyncio
 from config import PREFIX
 from core.database import load_data, save_data
+from utils.cog_shared import (
+    _IA, _IC, load_user_data, save_user_data, register_module_app_commands,
+)
 
 _afk_users = {}
 
@@ -79,5 +82,6 @@ async def slash_afkremove(i: discord.Interaction):
 
 
 
-async def setup(self, bot: commands.Bot):
+async def setup(bot: commands.Bot):
     await bot.add_cog(AFK(bot))
+    await register_module_app_commands(bot, globals())

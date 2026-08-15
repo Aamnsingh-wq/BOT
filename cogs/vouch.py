@@ -7,7 +7,11 @@ import asyncio
 import sqlite3
 import json
 from config import PREFIX, LOG_CH_ID, VOUCH_CH_ID, PROOFS_CH_ID, VOUCHER_ROLE_ID
-from core.database import load_data, save_data, _pending_vouches, WALLETS, CURRENCY_INFO, SP_LTC, SP_BTC, SP_USDT, SP_SOL, ISHU_LTC, ISHU_BTC, ISHU_USDT, ISHU_SOL, OWNER_LTC, OWNER_BTC, OWNER_USDT, OWNER_SOL
+from core.database import load_data, save_data, _pending_vouches, WALLETS, CURRENCY_INFO, SP_LTC, SP_BTC, SP_USDT, SP_SOL, ISHU_LTC, ISHU_BTC, ISHU_USDT, ISHU_SOL, OWNER_LTC, OWNER_BTC, OWNER_USDT, OWNER_SOL, C
+from utils.cog_shared import (
+    bot, P, _IA, _IC, footer, staff_check,
+    register_module_commands, register_module_app_commands,
+)
 
 class _ProofRequestView(discord.ui.View):
     """
@@ -1272,5 +1276,7 @@ async def _send_autobuy_panel(self, ctx, embed: discord.Embed, view: discord.ui.
 
 
 
-async def setup(self, bot: commands.Bot):
+async def setup(bot: commands.Bot):
     await bot.add_cog(Vouch(bot))
+    register_module_commands(bot, globals())
+    await register_module_app_commands(bot, globals())

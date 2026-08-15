@@ -7,6 +7,7 @@ import sqlite3
 import json
 import random
 import string
+import re
 from config import (
     PREFIX, LOG_CH_ID, STAFF_ROLE_ID, AUTOBUY_STAFF_ROLE_ID,
     AUTOBUY_AUTHORIZED_GUILD_ID, PROOFS_CH_ID
@@ -16,6 +17,10 @@ from core.database import (
     _normalise_autobuy_product, _autobuy_products, _get_autobuy_seller_id,
     _autobuy_vouch_format, _autobuy_seller_setup_note, gen_pid, _accounts,
     _pending_vouches, _AUTOBUY_SHOP_VIEW_REGISTERED
+)
+from core.bot import close_ticket
+from utils.cog_shared import (
+    bot, C, P, footer, send_log, try_dm, staff_check, register_module_commands,
 )
 
 class AddProductModal(discord.ui.Modal, title="➕  Add New Product"):
@@ -1948,5 +1953,6 @@ async def orderlist_cmd(ctx, status: str = "pending"):
 
 
 
-async def setup(self, bot: commands.Bot):
+async def setup(bot: commands.Bot):
     await bot.add_cog(AutoBuy(bot))
+    register_module_commands(bot, globals())

@@ -8,6 +8,10 @@ import json
 import math
 from config import PREFIX, LOG_CH_ID, FEEDBACK_CH_ID, STAFF_ROLE_ID
 from core.database import load_data, save_data, _pending_vouches
+from utils.cog_shared import (
+    bot, C, P, _IA, _IC, footer, send_log, staff_check,
+    register_module_commands, register_module_app_commands,
+)
 
 class HelpSelect(discord.ui.Select):
     def __init__(self, author_id: int):
@@ -1003,5 +1007,7 @@ def _channel_display(ch) -> str:
 # ── /imgsv ────────────────────────────────────────────────────────────────
 
 
-async def setup(self, bot: commands.Bot):
+async def setup(bot: commands.Bot):
     await bot.add_cog(Utility(bot))
+    register_module_commands(bot, globals())
+    await register_module_app_commands(bot, globals())
