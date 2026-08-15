@@ -19562,6 +19562,15 @@ WEBHOOK_PORT   = 5000
 # re-assigned with `global` inside a nested scope (Python raises SyntaxError).
 _bot_loop = None
 
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+#  APP COMMAND DECORATORS (discord.py 2.x)
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+# Allow both guild and user installs
+_IA = discord.app_commands.allowed_installs(guilds=True, users=True)
+# Allow guilds, DMs, and private channels
+_IC = discord.app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
+
 TICKET_TYPES = {
     "buy":      {"label": "🛒  Purchase",          "desc": "Buy a product from our shop",       "emoji": "🛒"},
     "support":  {"label": "🛠️  Support",           "desc": "Get help with an existing order",   "emoji": "🛠️"},
