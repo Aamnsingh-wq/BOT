@@ -350,7 +350,10 @@ USDT_NETWORK_INFO = {
 # ============================================================================
 # WEBHOOK CONFIGURATION
 # ============================================================================
-
+WEBHOOK_HOST = os.getenv(
+    "WEBHOOK_HOST",
+    "0.0.0.0",
+)
 WEBHOOK_SECRET = _env(
     "WEBHOOK_SECRET",
     "",
