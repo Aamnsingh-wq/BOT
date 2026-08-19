@@ -430,33 +430,74 @@ class _GPanelView(discord.ui.View):
 class Giveaways(commands.Cog):
     def __init__(self, bot: commands.Bot):
         self.bot = bot
+
+        # IMPORTANT:
+        # giveaway_loop must be a member of this Cog because __init__
+        # starts it with self.giveaway_loop.start().
+        #
+        # The previous version defined giveaway_loop at module level,
+        # which caused:
+        #   AttributeError: 'Giveaways' object has no attribute 'giveaway_loop'
         self.giveaway_loop.start()
 
     def cog_unload(self):
-        self.giveaway_loop.cancel()
+        if self.giveaway_loop.is_running():
+            self.giveaway_loop.cancel()
 
-@tasks.loop(seconds=30)
-async def giveaway_loop():
-    try:
-        now = datetime.datetime.now(datetime.timezone.utc)
-        for gid, g in list(load_giveaways().items()):
-            if not g.get("ended") and now >= datetime.datetime.fromisoformat(g["end_time"]):
-                await end_giveaway(gid)
-    except Exception:
-        pass
+    @tasks.loop(seconds=30)
+    async def giveaway_loop(self):
+        try:
+            now = datetime.datetime.now(datetime.timezone.utc)
 
+            for gid, g in list(load_giveaways().items()):
+                if g.get("ended"):
+                    continue
 
-@giveaway_loop.before_loop
-async def _before_giveaway_loop():
-    await bot.wait_until_ready()
+                try:
+                    end_dt = datetime.datetime.fromisoformat(g["end_time"])
 
+                    # Handle old stored timestamps that may not contain
+                    # timezone information.
+                    if end_dt.tzinfo is None:
+                        end_dt = end_dt.replace(tzinfo=datetime.timezone.utc)
 
-@giveaway_loop.error
-async def _giveaway_loop_error(exc: BaseException):
-    print(f"⚠️  giveaway_loop crashed: {exc!r} — restarting in 10 s")
-    await asyncio.sleep(10)
-    if not giveaway_loop.is_running():
-        giveaway_loop.restart()
+                    if now >= end_dt:
+                        await end_giveaway(gid)
+
+                except (KeyError, TypeError, ValueError) as exc:
+                    print(
+                        f"⚠️ Invalid giveaway data for {gid}: {exc!r}"
+                    )
+
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            # Do not allow one bad giveaway to kill the background loop.
+            print(f"⚠️ giveaway_loop iteration error: {exc!r}")
+
+    @giveaway_loop.before_loop
+    async def _before_giveaway_loop(self):
+        await self.bot.wait_until_ready()
+        print("✅ Giveaway background loop started (30s interval)")
+
+    @giveaway_loop.error
+    async def _giveaway_loop_error(self, exc: BaseException):
+        print(
+            f"⚠️ giveaway_loop crashed: {exc!r}"
+        )
+        # discord.py stops a task loop when its callback raises.
+        # Restart it after a short delay.
+        await asyncio.sleep(10)
+
+        if not self.giveaway_loop.is_running():
+            try:
+                self.giveaway_loop.restart()
+                print("🔄 giveaway_loop restarted")
+            except RuntimeError as restart_error:
+                print(
+                    f"❌ Could not restart giveaway_loop: "
+                    f"{restart_error!r}"
+                )
 
 
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -980,10 +1021,17 @@ HELP = {
 
 def help_embed(key: str) -> discord.Embed:
     pg = HELP[key]
-    e  = discord.Embed(title=pg["title"], description=pg["desc"], color=pg["color"],
-                       timestamp=datetime.datetime.now(datetime.timezone.utc))
+    e = discord.Embed(
+        title=pg["title"],
+        description=pg["desc"],
+        color=pg["color"],
+        timestamp=datetime.datetime.now(datetime.timezone.utc),
+    )
+
     for name, value, inline in pg["fields"]:
         e.add_field(name=name, value=value, inline=inline)
+
+    return e
 
 
 @commands.command(name="gstart", aliases=["gcreate"])
@@ -1478,5 +1526,10 @@ async def ghelp_cmd(ctx):
 
 
 async def setup(bot: commands.Bot):
+    # GiveawayView uses timeout=None and stable custom_ids, so register
+    # one persistent view when the Cog loads. This allows buttons on
+    # existing giveaway messages to continue working after a restart.
+    bot.add_view(GiveawayView())
+
     await bot.add_cog(Giveaways(bot))
     register_module_commands(bot, globals())
