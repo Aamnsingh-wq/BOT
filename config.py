@@ -23,7 +23,14 @@ from pathlib import Path
 
 import discord
 
+TICKET_CATEGORY = int(
+    os.getenv(
+        "TICKET_CATEGORY",
+        "0",
+    )
+)
 
+TICKET_CATEGORY_ID = TICKET_CATEGORY
 # ============================================================================
 # ENVIRONMENT HELPERS
 # ============================================================================
@@ -215,7 +222,14 @@ C = {
 # ============================================================================
 # TICKET CONFIGURATION
 # ============================================================================
+TICKET_CATEGORY = int(
+    os.getenv(
+        "TICKET_CATEGORY",
+        "0",
+    )
+)
 
+TICKET_CATEGORY_ID = TICKET_CATEGORY
 TICKET_TYPES = {
     "buy": {
         "label": "🛒  Purchase",
