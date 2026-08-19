@@ -6,12 +6,212 @@ import io
 import asyncio
 import json
 import math
-from config import PREFIX, LOG_CH_ID, FEEDBACK_CH_ID, STAFF_ROLE_ID
+import re
+import aiohttp
+from config import PREFIX, LOG_CH_ID, FEEDBACK_CH_ID, STAFF_ROLE_ID, AUTOBUY_STAFF_ROLE_ID
 from core.database import load_data, save_data, _pending_vouches
 from utils.cog_shared import (
-    bot, C, P, _IA, _IC, footer, send_log, staff_check,
+    bot, C, P, _IA, _IC, footer, send_log, staff_check, _bot_icon,
     register_module_commands, register_module_app_commands,
 )
+
+STATUS_ICON = {
+    discord.Status.online: ("🟢", "Online"),
+    discord.Status.idle: ("🟡", "Idle"),
+    discord.Status.dnd: ("🔴", "Do Not Disturb"),
+    discord.Status.offline: ("⚫", "Offline"),
+}
+
+
+def _resolve_custom_emojis(text: str) -> str:
+    """Resolve :emoji_name: where possible while preserving Discord emoji markup."""
+    return text
+
+
+def _safe_calc(expression: str) -> float:
+    """Safely evaluate basic arithmetic without using eval()."""
+    expression = expression.strip()
+    if not expression or len(expression) > 100:
+        raise ValueError("Invalid expression")
+
+    expression = (
+        expression.replace("×", "*")
+        .replace("÷", "/")
+        .replace("−", "-")
+        .replace(",", "")
+    )
+
+    if not re.fullmatch(r"[0-9. +\-*/()]+", expression):
+        raise ValueError("Invalid characters")
+
+    import ast
+
+    tree = ast.parse(expression, mode="eval")
+
+    def evaluate(node):
+        if isinstance(node, ast.Expression):
+            return evaluate(node.body)
+        if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)):
+            return float(node.value)
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
+            value = evaluate(node.operand)
+            return value if isinstance(node.op, ast.UAdd) else -value
+        if isinstance(node, ast.BinOp) and isinstance(
+            node.op, (ast.Add, ast.Sub, ast.Mult, ast.Div)
+        ):
+            left = evaluate(node.left)
+            right = evaluate(node.right)
+            if isinstance(node.op, ast.Add):
+                return left + right
+            if isinstance(node.op, ast.Sub):
+                return left - right
+            if isinstance(node.op, ast.Mult):
+                return left * right
+            if right == 0:
+                raise ZeroDivisionError
+            return left / right
+        raise ValueError("Unsupported expression")
+
+    result = evaluate(tree)
+    if not math.isfinite(result):
+        raise ValueError("Invalid result")
+    return result
+
+
+async def _eur_to_usd(amount: float) -> float | None:
+    """Fetch a live EUR/USD conversion rate and return USD amount."""
+    try:
+        url = "https://open.er-api.com/v6/latest/EUR"
+        timeout = aiohttp.ClientTimeout(total=10)
+        async with aiohttp.ClientSession() as session:
+            async with session.get(url, timeout=timeout) as response:
+                if response.status != 200:
+                    return None
+                data = await response.json()
+                rate = float(data.get("rates", {}).get("USD", 0))
+                if rate <= 0:
+                    return None
+                return amount * rate
+    except Exception:
+        return None
+
+
+def _loading_embed(title: str, description: str) -> discord.Embed:
+    return discord.Embed(
+        title=f"⏳  {title}",
+        description=description,
+        color=C["brand"],
+        timestamp=datetime.datetime.now(datetime.timezone.utc),
+    )
+
+
+def _err_embed(description: str) -> discord.Embed:
+    return discord.Embed(
+        title="❌  Error",
+        description=description,
+        color=C["danger"],
+    )
+
+
+async def try_dm(member: discord.abc.User, **kwargs) -> bool:
+    try:
+        await member.send(**kwargs)
+        return True
+    except (discord.Forbidden, discord.HTTPException):
+        return False
+
+
+def _steal_asset_name(name: str | None, fallback: str = "stolen_emoji") -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9_]", "_", name or "").strip("_")[:32]
+    return cleaned if len(cleaned) >= 2 else fallback
+
+
+_STEAL_EMOJI_URL_RE = re.compile(
+    r"^https?://(?:cdn|media)\.discordapp\.com/emojis/"
+    r"(?P<id>\d+)\.(?P<ext>png|gif|webp)(?:\?[^\s]*)?$",
+    re.IGNORECASE,
+)
+
+
+async def _download_steal_source(raw_value: str) -> tuple[str, str, bool, bytes]:
+    raw_value = raw_value.strip()
+    url_match = _STEAL_EMOJI_URL_RE.fullmatch(raw_value)
+
+    if url_match:
+        emoji_id = int(url_match.group("id"))
+        extension = url_match.group("ext").lower()
+        source_name = f"stolen_{emoji_id}"
+        animated = extension == "gif"
+    else:
+        parsed = discord.PartialEmoji.from_str(raw_value)
+        if parsed.id is None:
+            raise ValueError(
+                "Send a custom Discord emoji such as `<:name:id>` or its Discord CDN URL."
+            )
+        emoji_id = int(parsed.id)
+        source_name = parsed.name or f"stolen_{emoji_id}"
+        animated = bool(parsed.animated)
+        extension = "gif" if animated else "png"
+
+    url = (
+        f"https://cdn.discordapp.com/emojis/{emoji_id}."
+        f"{extension}?size=1024&quality=lossless"
+    )
+
+    try:
+        timeout = aiohttp.ClientTimeout(total=15)
+        async with aiohttp.ClientSession(
+            headers={"User-Agent": "BloodOathBot/1.0"}
+        ) as session:
+            async with session.get(url, timeout=timeout) as response:
+                if response.status != 200:
+                    raise ValueError(
+                        f"Discord CDN returned HTTP {response.status} for that emoji."
+                    )
+                data = await response.read()
+    except aiohttp.ClientError as exc:
+        raise ValueError(
+            "The emoji could not be downloaded from Discord."
+        ) from exc
+
+    if not data:
+        raise ValueError("Discord returned an empty emoji file.")
+    if len(data) > 5 * 1024 * 1024:
+        raise ValueError("That emoji file is too large to copy safely.")
+
+    return (
+        _steal_asset_name(source_name),
+        url,
+        animated,
+        data,
+    )
+
+
+HELP = {
+    "home": {
+        "emoji": "🏠",
+        "label": "Home",
+        "title": "📖  Command Reference",
+        "description": (
+            f"**Prefix:** `{P}`\n\n"
+            f"{P}help · {P}ping · {P}serverinfo · {P}userinfo · {P}avatar · {P}status\n"
+            f"{P}dm · {P}say · {P}announce · {P}embed · {P}dmall · {P}steal"
+        ),
+    },
+}
+
+
+def help_embed(category: str = "home") -> discord.Embed:
+    data = HELP.get(category, HELP["home"])
+    embed = discord.Embed(
+        title=data["title"],
+        description=data["description"],
+        color=C["brand"],
+        timestamp=datetime.datetime.now(datetime.timezone.utc),
+    )
+    embed.set_footer(text=footer())
+    return embed
+
 
 class HelpSelect(discord.ui.Select):
     def __init__(self, author_id: int):
@@ -390,7 +590,7 @@ async def help_cmd(ctx):
 
 @commands.command(name="ping")
 async def ping_cmd(ctx):
-    ms    = round(bot.latency * 1000)
+    ms    = round(ctx.bot.latency * 1000)
     color = C["success"] if ms < 100 else C["warn"] if ms < 200 else C["danger"]
     if ms < 80:
         quality = "🟢  **Excellent**";  signal = "📶📶📶📶"
@@ -581,7 +781,7 @@ async def dmall_cmd(ctx, *, message: str):
         timestamp=datetime.datetime.now(datetime.timezone.utc),
     )
     dm_embed.set_author(name=ctx.guild.name,
-                        icon_url=ctx.guild.icon.url if ctx.guild.icon else discord.Embed.Empty)
+                        icon_url=ctx.guild.icon.url if ctx.guild.icon else None)
     dm_embed.set_footer(text=f"Message from {ctx.guild.name}")
 
     for member in members:
@@ -638,7 +838,7 @@ VOUCH_ROLE_NAME  = "✅ Voucher"   # temporary role — auto-created if missing
 
 # ── helpers ───────────────────────────────────────────────────────────────
 
-async def _ensure_vouch_role(self, guild: discord.Guild) -> discord.Role | None:
+async def _ensure_vouch_role(guild: discord.Guild) -> discord.Role | None:
     """Get or create the Voucher role and wire it to the vouch channel."""
     role = discord.utils.get(guild.roles, name=VOUCH_ROLE_NAME)
     if not role:
@@ -878,7 +1078,7 @@ async def slash_help(i: discord.Interaction):
         ),
         inline=False,
     )
-    icon_url = self.bot.user.display_avatar.url if self.bot.user else None
+    icon_url = i.client.user.display_avatar.url if i.client.user else None
     e.set_author(name="Blood Oath Bot", icon_url=icon_url)
     e.set_footer(text="User-installable  ·  Add to your account via bot profile → Add App", icon_url=icon_url)
     await i.response.send_message(embed=e)
@@ -912,7 +1112,7 @@ async def slash_synccmds(i: discord.Interaction):
 
     # Global sync — makes commands visible in DMs and propagates to all guilds
     try:
-        global_synced = await bot.tree.sync()
+        global_synced = await i.client.tree.sync()
         names = ", ".join(f"`/{c.name}`" for c in global_synced[:10])
         if len(global_synced) > 10:
             names += f" … (+{len(global_synced) - 10} more)"
@@ -926,7 +1126,7 @@ async def slash_synccmds(i: discord.Interaction):
     # Per-guild sync — makes commands available INSTANTLY in this server
     if i.guild:
         try:
-            guild_synced = await bot.tree.sync(guild=i.guild)
+            guild_synced = await i.client.tree.sync(guild=i.guild)
             results.append(
                 f"🏠 **Guild sync:** {len(guild_synced)} command(s) — "
                 f"visible in this server **right now**"
@@ -972,7 +1172,7 @@ def _save_saved_images(images: dict) -> None:
     d["saved_images"] = images
     save_data(d)
 
-async def _image_name_autocomplete(self, i: discord.Interaction,
+async def _image_name_autocomplete(i: discord.Interaction,
     current: str,) -> list[discord.app_commands.Choice[str]]:
     """Autocomplete helper — returns matching saved image names."""
     saved = _load_saved_images()
@@ -1010,4 +1210,4 @@ def _channel_display(ch) -> str:
 async def setup(bot: commands.Bot):
     await bot.add_cog(Utility(bot))
     register_module_commands(bot, globals())
-    await register_module_app_commands(bot, globals())
+  

@@ -1,248 +1,1232 @@
+from __future__ import annotations
+
+import datetime
+
 import discord
 from discord.ext import commands
-import datetime
-import io
-import asyncio
-import json
-from config import PREFIX, LOG_CH_ID, STAFF_ROLE_ID
-from core.database import load_data, save_data
 
-invites_cache = {}
+from config import (
+    PREFIX,
+    C,
+)
 
-async def cache_invites(guild: discord.Guild):
+from core.database import (
+    load_data,
+    save_data,
+)
+
+from utils.cog_shared import (
+    footer,
+    register_module_commands,
+)
+
+
+# ============================================================
+# INVITE CACHE
+# ============================================================
+
+invites_cache: dict[int, dict[str, int]] = {}
+
+
+async def cache_invites(
+    guild: discord.Guild,
+) -> None:
+    """
+    Cache the current invite usage for a guild.
+
+    The cache is used by the invite tracking system to compare
+    invite usage when members join.
+    """
+
+    if guild is None:
+        return
+
     try:
         invites = await guild.invites()
-        invites_cache[guild.id] = {inv.code: inv.uses for inv in invites}
-    except Exception:
-        pass
 
-class Invites(commands.Cog):
-    def __init__(self, bot: commands.Bot):
+        invites_cache[guild.id] = {
+            invite.code: (
+                invite.uses or 0
+            )
+            for invite in invites
+        }
+
+    except (
+        discord.Forbidden,
+        discord.HTTPException,
+        discord.NotFound,
+    ):
+        # The bot may not have permission to view invites.
+        return
+
+    except Exception as exc:
+        print(
+            "⚠️ Failed to cache invites for "
+            f"{guild.name} ({guild.id}): "
+            f"{type(exc).__name__}: {exc}"
+        )
+
+
+# ============================================================
+# MEMBER STATUS
+# ============================================================
+
+def _status_str(
+    member: discord.Member | None,
+) -> str:
+    """
+    Return a simple online/offline status indicator.
+
+    This fixes the undefined _status_str() used throughout
+    the original file.
+    """
+
+    if member is None:
+        return "⚫"
+
+    status = member.status
+
+    if status == discord.Status.online:
+        return "🟢"
+
+    if status == discord.Status.idle:
+        return "🟡"
+
+    if status == discord.Status.dnd:
+        return "🔴"
+
+    return "⚫"
+
+
+# ============================================================
+# INVITE COG
+# ============================================================
+
+class Invites(
+    commands.Cog
+):
+
+    def __init__(
+        self,
+        bot: commands.Bot,
+    ):
         self.bot = bot
 
-    @commands.Cog.listener()
-    async def on_invite_create(self, invite: discord.Invite):
-        await cache_invites(invite.guild)
+    # --------------------------------------------------------
+    # READY
+    # --------------------------------------------------------
 
     @commands.Cog.listener()
-    async def on_invite_delete(self, invite: discord.Invite):
-        await cache_invites(invite.guild)
+    async def on_ready(
+        self,
+    ):
+        """
+        Populate the invite cache after the bot is ready.
 
-@commands.command(name="invites", aliases=["inv"])
-async def invites_cmd(ctx, member: discord.Member = None):
-    """,invites [@user]  — full invite breakdown with live status of each invited member."""
-    member  = member or ctx.author
-    d       = load_data()
-    stats   = d.get("invite_stats", {}).get(str(member.id), {})
-    total   = stats.get("total",   0)
-    left    = stats.get("left",    0)
-    fake    = stats.get("fake",    0)
-    rejoins = stats.get("rejoins", 0)
-    bonus   = stats.get("bonus",   0)
-    real    = max(0, total - left - fake + bonus)
-    joined_ids = stats.get("joined", [])
+        This does not overwrite the existing invite statistics.
+        It only initializes the runtime cache.
+        """
 
-    e = discord.Embed(
-        title=f"📨  Invites  ·  {member.display_name}",
-        color=C["teal"],
-        timestamp=datetime.datetime.now(datetime.timezone.utc),
+        for guild in self.bot.guilds:
+            await cache_invites(
+                guild
+            )
+
+    # --------------------------------------------------------
+    # INVITE CREATED
+    # --------------------------------------------------------
+
+    @commands.Cog.listener()
+    async def on_invite_create(
+        self,
+        invite: discord.Invite,
+    ):
+        if invite.guild is None:
+            return
+
+        await cache_invites(
+            invite.guild
+        )
+
+    # --------------------------------------------------------
+    # INVITE DELETED
+    # --------------------------------------------------------
+
+    @commands.Cog.listener()
+    async def on_invite_delete(
+        self,
+        invite: discord.Invite,
+    ):
+        if invite.guild is None:
+            return
+
+        await cache_invites(
+            invite.guild
+        )
+
+
+# ============================================================
+# INVITES
+# ============================================================
+
+@commands.command(
+    name="invites",
+    aliases=["inv"],
+)
+async def invites_cmd(
+    ctx: commands.Context,
+    member: discord.Member | None = None,
+):
+    """
+    ,invites [@user]
+
+    Full invite breakdown with live status of each
+    currently tracked invited member.
+    """
+
+    member = member or ctx.author
+
+    data = load_data()
+
+    stats = data.get(
+        "invite_stats",
+        {},
+    ).get(
+        str(member.id),
+        {},
     )
-    e.set_thumbnail(url=member.display_avatar.url)
-    e.add_field(name="✅ Real",      value=f"**{real}**",    inline=True)
-    e.add_field(name="📊 Total",     value=f"**{total}**",   inline=True)
-    e.add_field(name="🎁 Bonus",     value=f"**{bonus}**",   inline=True)
-    e.add_field(name="👥 In Server", value=f"**{len(joined_ids)}**", inline=True)
-    e.add_field(name="🚪 Left",      value=f"**{left}**",    inline=True)
-    e.add_field(name="👻 Fake",      value=f"**{fake}**",    inline=True)
-    e.add_field(name="🔄 Rejoins",   value=f"**{rejoins}**", inline=True)
 
-    # show live status of each currently-in-server invitee (up to 10)
+    total = int(
+        stats.get(
+            "total",
+            0,
+        )
+    )
+
+    left = int(
+        stats.get(
+            "left",
+            0,
+        )
+    )
+
+    fake = int(
+        stats.get(
+            "fake",
+            0,
+        )
+    )
+
+    rejoins = int(
+        stats.get(
+            "rejoins",
+            0,
+        )
+    )
+
+    bonus = int(
+        stats.get(
+            "bonus",
+            0,
+        )
+    )
+
+    real = max(
+        0,
+        total - left - fake + bonus,
+    )
+
+    joined_ids = stats.get(
+        "joined",
+        [],
+    )
+
+    if not isinstance(
+        joined_ids,
+        list,
+    ):
+        joined_ids = []
+
+    embed = discord.Embed(
+        title=(
+            f"📨 Invites · "
+            f"{member.display_name}"
+        ),
+        color=C["teal"],
+        timestamp=datetime.datetime.now(
+            datetime.timezone.utc
+        ),
+    )
+
+    embed.set_thumbnail(
+        url=member.display_avatar.url
+    )
+
+    embed.add_field(
+        name="✅ Real",
+        value=f"**{real}**",
+        inline=True,
+    )
+
+    embed.add_field(
+        name="📊 Total",
+        value=f"**{total}**",
+        inline=True,
+    )
+
+    embed.add_field(
+        name="🎁 Bonus",
+        value=f"**{bonus}**",
+        inline=True,
+    )
+
+    embed.add_field(
+        name="👥 In Server",
+        value=f"**{len(joined_ids)}**",
+        inline=True,
+    )
+
+    embed.add_field(
+        name="🚪 Left",
+        value=f"**{left}**",
+        inline=True,
+    )
+
+    embed.add_field(
+        name="👻 Fake",
+        value=f"**{fake}**",
+        inline=True,
+    )
+
+    embed.add_field(
+        name="🔄 Rejoins",
+        value=f"**{rejoins}**",
+        inline=True,
+    )
+
+    # --------------------------------------------------------
+    # CURRENT INVITED MEMBERS
+    # --------------------------------------------------------
+
     if joined_ids:
+
         rows = []
+
         for uid in joined_ids[-10:]:
-            m2 = ctx.guild.get_member(int(uid))
-            if m2:
-                rows.append(f"{_status_str(m2)}  {m2.display_name}")
+
+            try:
+                member_id = int(uid)
+            except (
+                TypeError,
+                ValueError,
+            ):
+                continue
+
+            invited_member = (
+                ctx.guild.get_member(
+                    member_id
+                )
+            )
+
+            if invited_member:
+
+                rows.append(
+                    f"{_status_str(invited_member)}  "
+                    f"{invited_member.display_name}"
+                )
+
             else:
-                rows.append(f"⚫ `<@{uid}>` *(left)*")
-        label = f"👥  Invited Members ({min(len(joined_ids), 10)} shown)"
-        e.add_field(name=label, value="\n".join(rows) or "—", inline=False)
 
-    e.set_footer(text=footer("Fake = left within 10 min  ·  Real = Total − Left − Fake + Bonus"))
-    await ctx.send(embed=e)
+                rows.append(
+                    f"⚫ <@{member_id}> *(left)*"
+                )
+
+        label = (
+            "👥 Invited Members "
+            f"({min(len(joined_ids), 10)} shown)"
+        )
+
+        embed.add_field(
+            name=label,
+            value="\n".join(rows) or "—",
+            inline=False,
+        )
+
+    embed.set_footer(
+        text=footer(
+            "Fake = left within 10 min · "
+            "Real = Total − Left − Fake + Bonus"
+        )
+    )
+
+    await ctx.send(
+        embed=embed
+    )
 
 
-@commands.command(name="inviteinfo", aliases=["whoinvited"])
-async def inviteinfo_cmd(ctx, member: discord.Member = None):
-    """,inviteinfo @user  — show who invited this user, when they joined, their current status."""
-    if not member:
-        await ctx.send(embed=discord.Embed(
-            description=f"❌  Usage: `{P}inviteinfo @user`", color=C["danger"]))
+# ============================================================
+# INVITE INFO
+# ============================================================
+
+@commands.command(
+    name="inviteinfo",
+    aliases=["whoinvited"],
+)
+async def inviteinfo_cmd(
+    ctx: commands.Context,
+    member: discord.Member | None = None,
+):
+    """
+    ,inviteinfo @user
+
+    Shows who invited the user, when they joined,
+    their current status and account age.
+    """
+
+    if member is None:
+
+        await ctx.send(
+            embed=discord.Embed(
+                description=(
+                    f"❌ Usage: "
+                    f"`{PREFIX}inviteinfo @user`"
+                ),
+                color=C["danger"],
+            )
+        )
+
         return
-    d       = load_data()
-    invites = d.get("invite_stats", {})
+
+    data = load_data()
+
+    invite_stats = data.get(
+        "invite_stats",
+        {},
+    )
+
     inviter_id = None
-    for uid, s in invites.items():
-        if str(member.id) in [str(x) for x in s.get("joined", [])]:
+
+    for uid, stats in invite_stats.items():
+
+        joined = stats.get(
+            "joined",
+            [],
+        )
+
+        if not isinstance(
+            joined,
+            list,
+        ):
+            continue
+
+        if str(
+            member.id
+        ) in {
+            str(x)
+            for x in joined
+        }:
+
             inviter_id = uid
             break
 
-    e = discord.Embed(
-        title=f"🔍  Invite Info  ·  {member.display_name}",
+    embed = discord.Embed(
+        title=(
+            f"🔍 Invite Info · "
+            f"{member.display_name}"
+        ),
         color=C["teal"],
-        timestamp=datetime.datetime.now(datetime.timezone.utc),
+        timestamp=datetime.datetime.now(
+            datetime.timezone.utc
+        ),
     )
-    e.set_thumbnail(url=member.display_avatar.url)
-    e.add_field(name="👤 User",       value=f"{member.mention}\n`{member.id}`", inline=True)
-    e.add_field(name="📅 Joined",
-                value=f"<t:{int(member.joined_at.timestamp())}:D>" if member.joined_at else "Unknown",
-                inline=True)
-    e.add_field(name="📡 Status",     value=_status_str(member), inline=True)
 
-    act = next((a for a in member.activities if not isinstance(a, discord.CustomActivity)), None)
-    cus = next((a for a in member.activities if isinstance(a, discord.CustomActivity)), None)
-    if act:
-        e.add_field(name="🎮 Activity", value=str(act.name), inline=True)
-    if cus and cus.name:
-        e.add_field(name="💬 Custom Status", value=str(cus.name)[:80], inline=True)
+    embed.set_thumbnail(
+        url=member.display_avatar.url
+    )
+
+    embed.add_field(
+        name="👤 User",
+        value=(
+            f"{member.mention}\n"
+            f"`{member.id}`"
+        ),
+        inline=True,
+    )
+
+    joined_at = member.joined_at
+
+    if joined_at:
+
+        joined_value = (
+            f"<t:{int(joined_at.timestamp())}:D>"
+        )
+
+    else:
+
+        joined_value = "Unknown"
+
+    embed.add_field(
+        name="📅 Joined",
+        value=joined_value,
+        inline=True,
+    )
+
+    embed.add_field(
+        name="📡 Status",
+        value=_status_str(member),
+        inline=True,
+    )
+
+    # --------------------------------------------------------
+    # ACTIVITY
+    # --------------------------------------------------------
+
+    normal_activity = next(
+        (
+            activity
+            for activity in member.activities
+            if not isinstance(
+                activity,
+                discord.CustomActivity,
+            )
+        ),
+        None,
+    )
+
+    custom_activity = next(
+        (
+            activity
+            for activity in member.activities
+            if isinstance(
+                activity,
+                discord.CustomActivity,
+            )
+        ),
+        None,
+    )
+
+    if normal_activity:
+
+        activity_name = getattr(
+            normal_activity,
+            "name",
+            None,
+        )
+
+        if activity_name:
+
+            embed.add_field(
+                name="🎮 Activity",
+                value=str(
+                    activity_name
+                )[:100],
+                inline=True,
+            )
+
+    if (
+        custom_activity
+        and custom_activity.name
+    ):
+
+        embed.add_field(
+            name="💬 Custom Status",
+            value=str(
+                custom_activity.name
+            )[:80],
+            inline=True,
+        )
+
+    # --------------------------------------------------------
+    # INVITER
+    # --------------------------------------------------------
 
     if inviter_id:
-        inv_member = ctx.guild.get_member(int(inviter_id))
-        inv_str    = inv_member.mention if inv_member else f"<@{inviter_id}> *(left)*"
-        e.add_field(name="📨 Invited By", value=inv_str, inline=False)
+
+        try:
+            inviter_member = (
+                ctx.guild.get_member(
+                    int(inviter_id)
+                )
+            )
+        except (
+            TypeError,
+            ValueError,
+        ):
+            inviter_member = None
+
+        if inviter_member:
+
+            inviter_text = (
+                inviter_member.mention
+            )
+
+        else:
+
+            inviter_text = (
+                f"<@{inviter_id}> *(left)*"
+            )
+
+        embed.add_field(
+            name="📨 Invited By",
+            value=inviter_text,
+            inline=False,
+        )
+
     else:
-        e.add_field(name="📨 Invited By", value="Unknown / used a direct link", inline=False)
 
-    e.add_field(name="📆 Account Age",
-                value=f"<t:{int(member.created_at.timestamp())}:R>", inline=True)
-    e.set_footer(text=footer())
-    await ctx.send(embed=e)
-
-
-@commands.command(name="inviteleader", aliases=["invitetop", "topinvites"])
-async def inviteleader_cmd(ctx):
-    """,inviteleader  — top 10 invite leaderboard with real/left/fake breakdown."""
-    stats = load_data().get("invite_stats", {})
-    if not stats:
-        await ctx.send(embed=discord.Embed(description="❌  No invite data yet.", color=C["danger"]))
-        return
-    ranked = sorted(
-        stats.items(),
-        key=lambda x: max(0, x[1].get("total", 0) - x[1].get("left", 0) - x[1].get("fake", 0) + x[1].get("bonus", 0)),
-        reverse=True
-    )[:10]
-    medals = ["🥇", "🥈", "🥉"]
-    e = discord.Embed(title="📨  Invite Leaderboard", color=C["teal"],
-                      timestamp=datetime.datetime.now(datetime.timezone.utc))
-    for idx, (uid, s) in enumerate(ranked, 1):
-        m2    = ctx.guild.get_member(int(uid))
-        name  = (m2.display_name if m2 else f"<@{uid}>")
-        lbl   = medals[idx - 1] if idx <= 3 else f"`#{idx}`"
-        bonus = s.get("bonus", 0)
-        real  = max(0, s.get("total", 0) - s.get("left", 0) - s.get("fake", 0) + bonus)
-        status = _status_str(m2) if m2 else "⚫ Left"
-        e.add_field(
-            name=f"{lbl}  {name}  {status}",
+        embed.add_field(
+            name="📨 Invited By",
             value=(
-                f"✅ Real: **{real}**  ·  📊 Total: **{s.get('total', 0)}**  ·  "
-                f"🚪 Left: **{s.get('left', 0)}**  ·  👻 Fake: **{s.get('fake', 0)}**"
-                + (f"  ·  🎁 Bonus: **{bonus}**" if bonus else "")
+                "Unknown / used a direct link"
             ),
             inline=False,
         )
-    e.set_footer(text=footer("Sorted by real invites"))
-    await ctx.send(embed=e)
 
+    # --------------------------------------------------------
+    # ACCOUNT AGE
+    # --------------------------------------------------------
 
-@commands.command(name="invitestats", aliases=["serverinvites"])
-async def invitestats_cmd(ctx):
-    """,invitestats  — server-wide invite analytics."""
-    stats = load_data().get("invite_stats", {})
-    if not stats:
-        await ctx.send(embed=discord.Embed(description="❌  No invite data yet.", color=C["danger"]))
-        return
-    total_inv  = sum(s.get("total", 0)   for s in stats.values())
-    total_real = sum(max(0, s.get("total", 0) - s.get("left", 0) - s.get("fake", 0) + s.get("bonus", 0)) for s in stats.values())
-    total_left = sum(s.get("left",  0)   for s in stats.values())
-    total_fake = sum(s.get("fake",  0)   for s in stats.values())
-    total_rej  = sum(s.get("rejoins", 0) for s in stats.values())
-    inviters   = len([s for s in stats.values() if s.get("total", 0) > 0])
-    e = discord.Embed(
-        title=f"📊  Server Invite Statistics  ·  {ctx.guild.name}",
-        color=C["teal"],
-        timestamp=datetime.datetime.now(datetime.timezone.utc),
+    embed.add_field(
+        name="📆 Account Age",
+        value=(
+            f"<t:{int(member.created_at.timestamp())}:R>"
+        ),
+        inline=True,
     )
-    e.set_thumbnail(url=ctx.guild.icon.url if ctx.guild.icon else discord.Embed.Empty)
-    e.add_field(name="📨 Total Invites",  value=f"**{total_inv}**",  inline=True)
-    e.add_field(name="✅ Real Invites",   value=f"**{total_real}**", inline=True)
-    e.add_field(name="👥 Active Inviters",value=f"**{inviters}**",   inline=True)
-    e.add_field(name="🚪 Left",           value=f"**{total_left}**", inline=True)
-    e.add_field(name="👻 Fake",           value=f"**{total_fake}**", inline=True)
-    e.add_field(name="🔄 Rejoins",        value=f"**{total_rej}**",  inline=True)
-    e.set_footer(text=footer(f"{len(stats)} tracked member(s)"))
-    await ctx.send(embed=e)
+
+    embed.set_footer(
+        text=footer()
+    )
+
+    await ctx.send(
+        embed=embed
+    )
 
 
-@commands.command(name="addinvites", aliases=["bonusinvites"])
-@commands.has_permissions(administrator=True)
-async def addinvites_cmd(ctx, member: discord.Member, amount: int):
-    """,addinvites @user <n>  — add bonus invites to a member (Admin)."""
-    if amount <= 0:
-        await ctx.send(embed=discord.Embed(description="❌  Amount must be > 0.", color=C["danger"]))
+# ============================================================
+# INVITE LEADERBOARD
+# ============================================================
+
+@commands.command(
+    name="inviteleader",
+    aliases=[
+        "invitetop",
+        "topinvites",
+    ],
+)
+async def inviteleader_cmd(
+    ctx: commands.Context,
+):
+
+    stats = load_data().get(
+        "invite_stats",
+        {},
+    )
+
+    if not stats:
+
+        await ctx.send(
+            embed=discord.Embed(
+                description=(
+                    "❌ No invite data yet."
+                ),
+                color=C["danger"],
+            )
+        )
+
         return
-    d = load_data()
-    d.setdefault("invite_stats", {}).setdefault(str(member.id), {})
-    d["invite_stats"][str(member.id)]["bonus"] = d["invite_stats"][str(member.id)].get("bonus", 0) + amount
-    save_data(d)
-    new_bonus = d["invite_stats"][str(member.id)]["bonus"]
-    await ctx.send(embed=discord.Embed(
-        description=f"✅  Added **{amount}** bonus invite(s) to {member.mention}. Total bonus: **{new_bonus}**.",
-        color=C["success"]))
+
+    def real_invites(
+        record: dict,
+    ) -> int:
+
+        return max(
+            0,
+            int(
+                record.get(
+                    "total",
+                    0,
+                )
+            )
+            - int(
+                record.get(
+                    "left",
+                    0,
+                )
+            )
+            - int(
+                record.get(
+                    "fake",
+                    0,
+                )
+            )
+            + int(
+                record.get(
+                    "bonus",
+                    0,
+                )
+            ),
+        )
+
+    ranked = sorted(
+        stats.items(),
+        key=lambda item: real_invites(
+            item[1]
+        ),
+        reverse=True,
+    )[:10]
+
+    medals = [
+        "🥇",
+        "🥈",
+        "🥉",
+    ]
+
+    embed = discord.Embed(
+        title="📨 Invite Leaderboard",
+        color=C["teal"],
+        timestamp=datetime.datetime.now(
+            datetime.timezone.utc
+        ),
+    )
+
+    for index, (
+        user_id,
+        record,
+    ) in enumerate(
+        ranked,
+        1,
+    ):
+
+        try:
+            member_id = int(
+                user_id
+            )
+        except (
+            TypeError,
+            ValueError,
+        ):
+            continue
+
+        invited_member = (
+            ctx.guild.get_member(
+                member_id
+            )
+        )
+
+        name = (
+            invited_member.display_name
+            if invited_member
+            else f"<@{member_id}>"
+        )
+
+        label = (
+            medals[index - 1]
+            if index <= 3
+            else f"`#{index}`"
+        )
+
+        bonus = int(
+            record.get(
+                "bonus",
+                0,
+            )
+        )
+
+        real = real_invites(
+            record
+        )
+
+        status = (
+            _status_str(
+                invited_member
+            )
+            if invited_member
+            else "⚫ Left"
+        )
+
+        value = (
+            f"✅ Real: **{real}**  ·  "
+            f"📊 Total: **{record.get('total', 0)}**  ·  "
+            f"🚪 Left: **{record.get('left', 0)}**  ·  "
+            f"👻 Fake: **{record.get('fake', 0)}**"
+        )
+
+        if bonus:
+
+            value += (
+                f"  ·  🎁 Bonus: **{bonus}**"
+            )
+
+        embed.add_field(
+            name=(
+                f"{label}  {name}  {status}"
+            ),
+            value=value,
+            inline=False,
+        )
+
+    embed.set_footer(
+        text=footer(
+            "Sorted by real invites"
+        )
+    )
+
+    await ctx.send(
+        embed=embed
+    )
 
 
-@commands.command(name="removeinvites", aliases=["deductinvites"])
-@commands.has_permissions(administrator=True)
-async def removeinvites_cmd(ctx, member: discord.Member, amount: int):
-    """,removeinvites @user <n>  — remove bonus invites from a member (Admin)."""
-    if amount <= 0:
-        await ctx.send(embed=discord.Embed(description="❌  Amount must be > 0.", color=C["danger"]))
+# ============================================================
+# SERVER INVITE STATISTICS
+# ============================================================
+
+@commands.command(
+    name="invitestats",
+    aliases=["serverinvites"],
+)
+async def invitestats_cmd(
+    ctx: commands.Context,
+):
+
+    stats = load_data().get(
+        "invite_stats",
+        {},
+    )
+
+    if not stats:
+
+        await ctx.send(
+            embed=discord.Embed(
+                description=(
+                    "❌ No invite data yet."
+                ),
+                color=C["danger"],
+            )
+        )
+
         return
-    d = load_data()
-    d.setdefault("invite_stats", {}).setdefault(str(member.id), {})
-    cur = d["invite_stats"][str(member.id)].get("bonus", 0)
-    d["invite_stats"][str(member.id)]["bonus"] = cur - amount
-    save_data(d)
-    new_bonus = d["invite_stats"][str(member.id)]["bonus"]
-    await ctx.send(embed=discord.Embed(
-        description=f"✅  Removed **{amount}** bonus invite(s) from {member.mention}. Bonus now: **{new_bonus}**.",
-        color=C["success"]))
+
+    total_invites = sum(
+        int(
+            record.get(
+                "total",
+                0,
+            )
+        )
+        for record in stats.values()
+    )
+
+    total_real = sum(
+        max(
+            0,
+            int(
+                record.get(
+                    "total",
+                    0,
+                )
+            )
+            - int(
+                record.get(
+                    "left",
+                    0,
+                )
+            )
+            - int(
+                record.get(
+                    "fake",
+                    0,
+                )
+            )
+            + int(
+                record.get(
+                    "bonus",
+                    0,
+                )
+            ),
+        )
+        for record in stats.values()
+    )
+
+    total_left = sum(
+        int(
+            record.get(
+                "left",
+                0,
+            )
+        )
+        for record in stats.values()
+    )
+
+    total_fake = sum(
+        int(
+            record.get(
+                "fake",
+                0,
+            )
+        )
+        for record in stats.values()
+    )
+
+    total_rejoins = sum(
+        int(
+            record.get(
+                "rejoins",
+                0,
+            )
+        )
+        for record in stats.values()
+    )
+
+    active_inviters = len(
+        [
+            record
+            for record in stats.values()
+            if int(
+                record.get(
+                    "total",
+                    0,
+                )
+            ) > 0
+        ]
+    )
+
+    embed = discord.Embed(
+        title=(
+            f"📊 Server Invite Statistics · "
+            f"{ctx.guild.name}"
+        ),
+        color=C["teal"],
+        timestamp=datetime.datetime.now(
+            datetime.timezone.utc
+        ),
+    )
+
+    if ctx.guild.icon:
+
+        embed.set_thumbnail(
+            url=ctx.guild.icon.url
+        )
+
+    embed.add_field(
+        name="📨 Total Invites",
+        value=f"**{total_invites}**",
+        inline=True,
+    )
+
+    embed.add_field(
+        name="✅ Real Invites",
+        value=f"**{total_real}**",
+        inline=True,
+    )
+
+    embed.add_field(
+        name="👥 Active Inviters",
+        value=f"**{active_inviters}**",
+        inline=True,
+    )
+
+    embed.add_field(
+        name="🚪 Left",
+        value=f"**{total_left}**",
+        inline=True,
+    )
+
+    embed.add_field(
+        name="👻 Fake",
+        value=f"**{total_fake}**",
+        inline=True,
+    )
+
+    embed.add_field(
+        name="🔄 Rejoins",
+        value=f"**{total_rejoins}**",
+        inline=True,
+    )
+
+    embed.set_footer(
+        text=footer(
+            f"{len(stats)} tracked member(s)"
+        )
+    )
+
+    await ctx.send(
+        embed=embed
+    )
 
 
-@commands.command(name="invitereset", aliases=["resetinvite"])
-@commands.has_permissions(administrator=True)
-async def invitereset_cmd(ctx, member: discord.Member):
-    """,invitereset @user  — reset all invite stats for one member (Admin)."""
-    d = load_data()
-    d.setdefault("invite_stats", {}).pop(str(member.id), None)
-    save_data(d)
-    await ctx.send(embed=discord.Embed(
-        description=f"✅  Invite stats reset for {member.mention}.", color=C["success"]))
+# ============================================================
+# ADD BONUS INVITES
+# ============================================================
+
+@commands.command(
+    name="addinvites",
+    aliases=["bonusinvites"],
+)
+@commands.has_permissions(
+    administrator=True
+)
+async def addinvites_cmd(
+    ctx: commands.Context,
+    member: discord.Member,
+    amount: int,
+):
+
+    if amount <= 0:
+
+        await ctx.send(
+            embed=discord.Embed(
+                description=(
+                    "❌ Amount must be greater than 0."
+                ),
+                color=C["danger"],
+            )
+        )
+
+        return
+
+    data = load_data()
+
+    invite_stats = data.setdefault(
+        "invite_stats",
+        {},
+    )
+
+    member_stats = invite_stats.setdefault(
+        str(member.id),
+        {},
+    )
+
+    member_stats["bonus"] = (
+        int(
+            member_stats.get(
+                "bonus",
+                0,
+            )
+        )
+        + amount
+    )
+
+    save_data(
+        data
+    )
+
+    new_bonus = member_stats[
+        "bonus"
+    ]
+
+    await ctx.send(
+        embed=discord.Embed(
+            description=(
+                f"✅ Added **{amount}** bonus invite(s) "
+                f"to {member.mention}.\n"
+                f"Total bonus: **{new_bonus}**."
+            ),
+            color=C["success"],
+        )
+    )
 
 
-@commands.command(name="resetallinvites", aliases=["clearallinvites"])
-@commands.has_permissions(administrator=True)
-async def resetallinvites_cmd(ctx):
-    """,resetallinvites  — wipe ALL invite stats for every member (Admin)."""
-    d = load_data()
-    count = len(d.get("invite_stats", {}))
-    d["invite_stats"] = {}
-    save_data(d)
-    await ctx.send(embed=discord.Embed(
-        description=f"✅  All invite stats wiped. **{count}** record(s) cleared.",
-        color=C["success"]))
+# ============================================================
+# REMOVE BONUS INVITES
+# ============================================================
 
-# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+@commands.command(
+    name="removeinvites",
+    aliases=["deductinvites"],
+)
+@commands.has_permissions(
+    administrator=True
+)
+async def removeinvites_cmd(
+    ctx: commands.Context,
+    member: discord.Member,
+    amount: int,
+):
+
+    if amount <= 0:
+
+        await ctx.send(
+            embed=discord.Embed(
+                description=(
+                    "❌ Amount must be greater than 0."
+                ),
+                color=C["danger"],
+            )
+        )
+
+        return
+
+    data = load_data()
+
+    invite_stats = data.setdefault(
+        "invite_stats",
+        {},
+    )
+
+    member_stats = invite_stats.setdefault(
+        str(member.id),
+        {},
+    )
+
+    current_bonus = int(
+        member_stats.get(
+            "bonus",
+            0,
+        )
+    )
+
+    member_stats["bonus"] = max(
+        0,
+        current_bonus - amount,
+    )
+
+    save_data(
+        data
+    )
+
+    new_bonus = member_stats[
+        "bonus"
+    ]
+
+    await ctx.send(
+        embed=discord.Embed(
+            description=(
+                f"✅ Removed **{amount}** bonus invite(s) "
+                f"from {member.mention}.\n"
+                f"Bonus now: **{new_bonus}**."
+            ),
+            color=C["success"],
+        )
+    )
 
 
-async def setup(self, bot: commands.Bot):
-    await bot.add_cog(Invites(bot))
+# ============================================================
+# RESET MEMBER INVITES
+# ============================================================
+
+@commands.command(
+    name="invitereset",
+    aliases=["resetinvite"],
+)
+@commands.has_permissions(
+    administrator=True
+)
+async def invitereset_cmd(
+    ctx: commands.Context,
+    member: discord.Member,
+):
+
+    data = load_data()
+
+    invite_stats = data.setdefault(
+        "invite_stats",
+        {},
+    )
+
+    invite_stats.pop(
+        str(member.id),
+        None,
+    )
+
+    save_data(
+        data
+    )
+
+    await ctx.send(
+        embed=discord.Embed(
+            description=(
+                f"✅ Invite stats reset for "
+                f"{member.mention}."
+            ),
+            color=C["success"],
+        )
+    )
+
+
+# ============================================================
+# RESET ALL INVITES
+# ============================================================
+
+@commands.command(
+    name="resetallinvites",
+    aliases=["clearallinvites"],
+)
+@commands.has_permissions(
+    administrator=True
+)
+async def resetallinvites_cmd(
+    ctx: commands.Context,
+):
+
+    data = load_data()
+
+    count = len(
+        data.get(
+            "invite_stats",
+            {},
+        )
+    )
+
+    data["invite_stats"] = {}
+
+    save_data(
+        data
+    )
+
+    await ctx.send(
+        embed=discord.Embed(
+            description=(
+                f"✅ All invite stats wiped.\n"
+                f"**{count}** record(s) cleared."
+            ),
+            color=C["success"],
+        )
+    )
+
+
+# ============================================================
+# SETUP
+# ============================================================
+
+async def setup(
+    bot: commands.Bot,
+):
+    """
+    Cog entry point.
+
+    NOTE:
+    The original file had:
+        async def setup(self, bot)
+
+    which is incorrect. Discord.py calls setup(bot).
+    """
+
+    await bot.add_cog(
+        Invites(bot)
+    )
+
+    # These commands are defined at module level rather
+    # than inside the Cog, so register them explicitly.
+    for command in (
+        invites_cmd,
+        inviteinfo_cmd,
+        inviteleader_cmd,
+        invitestats_cmd,
+        addinvites_cmd,
+        removeinvites_cmd,
+        invitereset_cmd,
+        resetallinvites_cmd,
+    ):
+
+        if bot.get_command(
+            command.name
+        ) is None:
+
+            bot.add_command(
+                command
+            )
+
+    print(
+        "✅ Invites module loaded successfully."
+    )

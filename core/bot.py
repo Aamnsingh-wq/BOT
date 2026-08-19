@@ -1,406 +1,510 @@
-import os
-import sys
+"""
+Core Discord bot instance and runtime helpers.
+
+Responsibilities:
+    - Create the single Discord Bot instance
+    - Load Cogs exactly once
+    - Provide shared helpers used by Cogs
+    - Maintain invite cache
+    - Provide API circuit-breaker state
+    - Handle global Discord errors
+    - Run lightweight bot-wide background tasks
+
+Do NOT:
+    - create another Bot instance
+    - create another asyncio event loop
+    - start Flask/webhook servers
+    - manually import individual Cog classes after loading
+"""
+
+from __future__ import annotations
+
 import asyncio
 import datetime
+import importlib
+import os
+import time
 import traceback
-import io
-import time as _time
-import aiohttp
+from pathlib import Path
+from typing import Any
+
 import discord
 from discord.ext import commands, tasks
-from config import (
-    PREFIX, TOKEN, LOG_CH_ID, STAFF_ROLE_ID, TRANSCRIPT_CH_ID,
-    FEEDBACK_CH_ID, VOUCH_CH_ID
-)
-from core.database import _resolve_custom_emojis, load_data, save_data, C, _pending_vouches, _seen_tx, _AUTOBUY_SHOP_VIEW_REGISTERED
 
-# Forward declarations - these are imported after cogs are loaded
-TicketOpenView = None
-TicketControlView = None
-AutoBuyPayView = None
-AutoBuyShopView = None
-_ProofRequestView = None
-GiveawayView = None
-DMFeedbackView = None
-VouchClientView = None
-_VouchStartView = None
-ExchangeDoneConfirmView = None
-VerifyCog = None
-giveaway_loop = None
-payment_watcher = None
-cache_invites = None
+from config import (
+    PREFIX,
+    TOKEN,
+    LOG_CH_ID,
+    STAFF_ROLE_ID,
+    VOUCH_CH_ID,
+)
+
+from core.database import (
+    _resolve_custom_emojis,
+    load_data,
+    save_data,
+    C,
+    _pending_vouches,
+    _seen_tx,
+    _AUTOBUY_SHOP_VIEW_REGISTERED,
+)
+
+
+# ============================================================================
+# DISCORD BOT
+# ============================================================================
 
 intents = discord.Intents.all()
-bot = commands.Bot(command_prefix=PREFIX, intents=intents, help_command=None)
 
-# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-#  CIRCUIT BREAKER STATE (for blockchain API health monitoring)
-# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+bot = commands.Bot(
+    command_prefix=PREFIX,
+    intents=intents,
+    help_command=None,
+)
 
-_API_FAIL_COUNT: dict[str, int] = {}
-_API_DEAD_UNTIL: dict[str, float] = {}
-_CIRCUIT_COOLDOWN: float = 60.0
-_CIRCUIT_THRESHOLD: int = 3
 
-def _circuit_ok(name: str) -> bool:
-    """Return True if the circuit breaker allows a call to this API."""
-    until = _API_DEAD_UNTIL.get(name, 0.0)
-    if until == 0.0:
-        return True
-    if _time.time() > until:
-        _API_DEAD_UNTIL.pop(name, None)
-        _API_FAIL_COUNT.pop(name, None)
-        return True
-    return False
+# ============================================================================
+# GLOBAL ALIASES
+# ============================================================================
 
-def _circuit_fail(name: str) -> None:
-    """Record a failure; trip breaker after threshold consecutive failures."""
-    count = _API_FAIL_COUNT.get(name, 0) + 1
-    _API_FAIL_COUNT[name] = count
-    if count >= _CIRCUIT_THRESHOLD:
-        _API_DEAD_UNTIL[name] = _time.time() + _CIRCUIT_COOLDOWN
-        print(f"⚡ circuit breaker TRIPPED for '{name}' — pausing for {int(_CIRCUIT_COOLDOWN)}s")
+VOUCH_CHANNEL_ID = VOUCH_CH_ID
 
-def _circuit_success(name: str) -> None:
-    """Record a success; reset the failure counter for this API."""
-    _API_FAIL_COUNT.pop(name, None)
-    _API_DEAD_UNTIL.pop(name, None)
 
-# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-#  SHARED STATE
-# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+# ============================================================================
+# INVITE CACHE
+# ============================================================================
 
-VOUCH_CHANNEL_ID = VOUCH_CH_ID  # Alias for consistency with cogs
-
-_MANAGED_LOOPS = []
-
-@bot.event
-async def setup_hook():
-    try:
-        synced = await bot.tree.sync()
-        print(f"[setup_hook] ✅ Global command sync: {len(synced)} command(s) registered")
-        for cmd in synced:
-            print(f"  • /{cmd.name}")
-    except Exception as exc:
-        print(f"[setup_hook] ⚠️  Global sync failed: {exc!r}")
-
-# in-memory invite cache {guild_id: {code: uses}}
+# {
+#     guild_id: {
+#         invite_code: uses
+#     }
+# }
 invite_cache: dict[int, dict[str, int]] = {}
 
-# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-#  SHARED HELPERS
-# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
-async def send_log(guild: discord.Guild, embed: discord.Embed) -> None:
-    ch = guild.get_channel(LOG_CH_ID)
-    if ch:
-        try:
-            await ch.send(embed=embed)
-        except discord.Forbidden:
-            pass
+async def cache_invites(
+    guild: discord.Guild,
+) -> dict[str, int]:
+    """
+    Cache invite usage for a guild.
 
-async def try_dm(member: discord.Member, **kwargs) -> bool:
+    The bot requires Manage Server / Manage Guild permissions to fetch
+    invites. If Discord refuses the request, the existing cache is preserved.
+    """
+
+    if guild is None:
+        return {}
+
+    try:
+        invites = await guild.invites()
+
+        snapshot = {
+            invite.code: invite.uses or 0
+            for invite in invites
+        }
+
+        invite_cache[guild.id] = snapshot
+
+        return snapshot
+
+    except discord.Forbidden:
+        print(
+            f"[invites] Missing permission to read invites in "
+            f"{guild.name} ({guild.id})"
+        )
+        return invite_cache.get(guild.id, {})
+
+    except discord.HTTPException as exc:
+        print(
+            f"[invites] Failed to fetch invites for "
+            f"{guild.name}: {exc!r}"
+        )
+        return invite_cache.get(guild.id, {})
+
+    except Exception as exc:
+        print(
+            f"[invites] Unexpected invite-cache error for "
+            f"{guild.name}: {exc!r}"
+        )
+        return invite_cache.get(guild.id, {})
+
+
+# ============================================================================
+# SHARED DISCORD HELPERS
+# ============================================================================
+
+async def send_log(
+    guild: discord.Guild | None,
+    embed: discord.Embed,
+) -> None:
+    """
+    Send an embed to the configured log channel.
+    """
+
+    if guild is None:
+        return
+
+    try:
+        channel = guild.get_channel(LOG_CH_ID)
+
+        if channel is None:
+            try:
+                channel = await bot.fetch_channel(LOG_CH_ID)
+            except Exception:
+                channel = None
+
+        if channel is None:
+            return
+
+        await channel.send(embed=embed)
+
+    except discord.Forbidden:
+        print(
+            f"[log] Missing permission to send to log channel "
+            f"{LOG_CH_ID}"
+        )
+
+    except discord.HTTPException as exc:
+        print(
+            f"[log] Failed to send log embed: {exc!r}"
+        )
+
+    except Exception as exc:
+        print(
+            f"[log] Unexpected logging error: {exc!r}"
+        )
+
+
+async def try_dm(
+    member: discord.Member | discord.User,
+    **kwargs: Any,
+) -> bool:
+    """
+    Safely send a DM.
+
+    Returns True when the DM was successfully sent.
+    """
+
     try:
         await member.send(**kwargs)
         return True
+
     except discord.Forbidden:
         return False
 
-def staff_check():
-    async def pred(ctx):
-        role = ctx.guild.get_role(STAFF_ROLE_ID)
-        if role in ctx.author.roles or ctx.author.guild_permissions.administrator:
-            return True
-        raise commands.MissingPermissions(["staff"])
-    return commands.check(pred)
+    except discord.HTTPException as exc:
+        print(
+            f"[dm] HTTP error sending DM to {member}: {exc!r}"
+        )
+        return False
+
+    except Exception as exc:
+        print(
+            f"[dm] Unexpected DM error: {exc!r}"
+        )
+        return False
+
 
 def ts() -> str:
-    return datetime.datetime.now(datetime.timezone.utc).strftime("%d %b %Y · %H:%M UTC")
+    """
+    Current UTC timestamp formatted for embeds/logs.
+    """
+
+    return datetime.datetime.now(
+        datetime.timezone.utc
+    ).strftime(
+        "%d %b %Y · %H:%M UTC"
+    )
+
 
 def footer(extra: str = "") -> str:
-    return f"{extra}  ·  {ts()}" if extra else ts()
+    """
+    Standard bot footer.
+    """
 
-STATUS_ICON = {
-    discord.Status.online:  ("🟢", "Online"),
-    discord.Status.idle:    ("🟡", "Idle"),
-    discord.Status.dnd:     ("🔴", "Do Not Disturb"),
-    discord.Status.offline: ("⚫", "Offline"),
-}
+    if extra:
+        return f"{extra}  ·  {ts()}"
 
-# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-#  TRANSCRIPT BUILDER
-# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+    return ts()
 
-async def build_transcript(channel: discord.TextChannel, opener) -> bytes:
-    msgs   = [m async for m in channel.history(limit=None, oldest_first=True)]
-    now_s  = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
-    rows   = ""
-    for m in msgs:
-        av  = m.author.display_avatar.url if m.author.display_avatar else ""
-        txt = discord.utils.escape_mentions(m.content or "")
-        att = " ".join(f'<a href="{a.url}">[{a.filename}]</a>' for a in m.attachments)
-        rows += (
-            f'<div class="msg">'
-            f'<img class="av" src="{av}" onerror="this.style.display=\'none\'">'
-            f'<div class="body">'
-            f'<span class="name">{discord.utils.escape_mentions(m.author.display_name)}</span>'
-            f'<span class="ts">{m.created_at.strftime("%H:%M")}</span>'
-            f'<div class="text">{txt} {att}</div>'
-            f'</div></div>\n'
+
+def staff_check():
+    """
+    Standard prefix-command staff permission check.
+
+    Administrators are always allowed.
+    Otherwise the configured STAFF_ROLE_ID is required.
+    """
+
+    async def predicate(ctx: commands.Context) -> bool:
+
+        if ctx.guild is None:
+            raise commands.NoPrivateMessage()
+
+        member = ctx.author
+
+        if member.guild_permissions.administrator:
+            return True
+
+        role = ctx.guild.get_role(
+            STAFF_ROLE_ID
         )
-    html = f"""<!DOCTYPE html>
-<html lang="en"><head><meta charset="UTF-8"><title>Transcript — #{channel.name}</title>
-<style>
-*{{box-sizing:border-box;margin:0;padding:0}}
-body{{background:#1e1f22;color:#dbdee1;font-family:'Segoe UI',sans-serif;padding:28px}}
-h1{{color:#fff;font-size:22px;margin-bottom:6px}}
-.meta{{color:#949ba4;font-size:13px;border-bottom:1px solid #3b3d44;padding-bottom:14px;margin-bottom:22px}}
-.msg{{display:flex;gap:14px;padding:5px 8px;border-radius:6px}}
-.msg:hover{{background:#2b2d31}}
-.av{{width:40px;height:40px;border-radius:50%;object-fit:cover;flex-shrink:0;margin-top:3px}}
-.body{{flex:1}}.name{{font-weight:700;color:#fff;font-size:14px;margin-right:8px}}
-.ts{{color:#949ba4;font-size:11px}}
-.text{{color:#dbdee1;font-size:14px;margin-top:3px;line-height:1.6;word-break:break-word}}
-a{{color:#00a8fc}}
-</style></head><body>
-<h1>📋 Ticket Transcript — #{channel.name}</h1>
-<div class="meta">Opened by <strong>{opener}</strong> &nbsp;·&nbsp; {now_s} &nbsp;·&nbsp; {len(msgs)} messages</div>
-{rows}</body></html>"""
-    return html.encode("utf-8")
 
-# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-#  TICKET — CLOSE FLOW
-# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+        if role is not None and role in member.roles:
+            return True
 
-async def close_ticket(channel: discord.TextChannel, closed_by, guild: discord.Guild) -> None:
-    data   = load_data()
-    info   = data.get("tickets", {}).get(str(channel.id))
-    if not info:
-        await channel.delete(reason="Ticket closed")
-        return
+        raise commands.MissingPermissions(
+            ["staff"]
+        )
 
-    opener = guild.get_member(info.get("opener_id", 0))
-    html   = await build_transcript(channel, opener or closed_by)
-
-    # send transcript to log channel
-    tr_ch = guild.get_channel(TRANSCRIPT_CH_ID)
-    if tr_ch:
-        e = discord.Embed(title="📋  Ticket Transcript", color=C["orange"],
-                          timestamp=datetime.datetime.now(datetime.timezone.utc))
-        e.add_field(name="Channel",   value=f"#{channel.name}",            inline=True)
-        e.add_field(name="Closed By", value=str(closed_by),                inline=True)
-        e.add_field(name="Opened By", value=info.get("opener_name", "?"),   inline=True)
-        e.add_field(name="Type",      value=info.get("type", "—").title(),  inline=True)
-        e.set_footer(text=footer())
-        await tr_ch.send(embed=e,
-                         file=discord.File(io.BytesIO(html), f"transcript-{channel.name}.html"))
-
-    # DM opener
-    if opener:
-        dm = discord.Embed(
-            title="📋  Your Ticket Has Been Closed",
-            description=(
-                f"Your ticket **#{channel.name}** was closed by **{closed_by}**.\n"
-                "A full transcript is attached below for your records."
-            ),
-            color=C["orange"], timestamp=datetime.datetime.now(datetime.timezone.utc))
-        dm.set_footer(text=footer())
-        await try_dm(opener, embed=dm,
-                     file=discord.File(io.BytesIO(html), f"transcript-{channel.name}.html"))
-
-    # log
-    log_e = discord.Embed(title="🔒  Ticket Closed", color=C["danger"],
-                          timestamp=datetime.datetime.now(datetime.timezone.utc))
-    log_e.add_field(name="Channel",   value=channel.name)
-    log_e.add_field(name="Closed By", value=str(closed_by))
-    log_e.add_field(name="Opened By", value=info.get("opener_name", "?"))
-    log_e.set_footer(text=footer())
-    await send_log(guild, log_e)
-
-    data["tickets"].pop(str(channel.id), None)
-    save_data(data)
-    await channel.delete(reason=f"Ticket closed by {closed_by}")
-
-# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-#  TICKET — VIEWS & MODALS
-# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+    return commands.check(predicate)
 
 
+# ============================================================================
+# API CIRCUIT BREAKER
+# ============================================================================
 
-@bot.event
-async def on_ready():
-    try:
-        # Add persistent views — these are now available after cogs loaded
-        if TicketOpenView is not None:
-            bot.add_view(TicketOpenView())
-        if TicketControlView is not None:
-            bot.add_view(TicketControlView())
-        if AutoBuyPayView is not None:
-            bot.add_view(AutoBuyPayView())
-        if AutoBuyShopView is not None:
-            global _AUTOBUY_SHOP_VIEW_REGISTERED
-            if not _AUTOBUY_SHOP_VIEW_REGISTERED:
-                bot.add_view(AutoBuyShopView([]))
-                _AUTOBUY_SHOP_VIEW_REGISTERED = True
-        if _ProofRequestView is not None:
-            bot.add_view(_ProofRequestView(0, "", "", 0))
-        if GiveawayView is not None:
-            bot.add_view(GiveawayView())
-        if DMFeedbackView is not None:
-            bot.add_view(DMFeedbackView())
-        if VouchClientView is not None:
-            bot.add_view(VouchClientView())
-        if _VouchStartView is not None:
-            bot.add_view(_VouchStartView())
-        if ExchangeDoneConfirmView is not None:
-            bot.add_view(ExchangeDoneConfirmView())
-    except Exception as e:
-        print(f"⚠️  Error adding persistent views: {e}")
-        traceback.print_exc()
-    
-    # Load VerifyCog if not already loaded
-    if VerifyCog is not None:
-        if not bot.cogs.get("VerifyCog"):
-            try:
-                await bot.add_cog(VerifyCog(bot))
-                print("✅  VerifyCog loaded")
-            except Exception as _ve:
-                print(f"⚠️  VerifyCog failed to load: {_ve!r}")
-    
-    # Start background task loops if they're available
-    try:
-        if giveaway_loop is not None and not giveaway_loop.is_running():
-            giveaway_loop.start()
-        if payment_watcher is not None and not payment_watcher.is_running():
-            payment_watcher.start()
-        if not status_guard.is_running():
-            status_guard.start()
-        if not api_health_monitor.is_running():
-            api_health_monitor.start()
-        if not autobuy_vouch_reminder.is_running():
-            autobuy_vouch_reminder.start()
-    except Exception as e:
-        print(f"⚠️  Error starting loops: {e}")
-        traceback.print_exc()
-    
-    # Register all loops with the watchdog and start it
-    global _MANAGED_LOOPS
-    _MANAGED_LOOPS = [
-        loop for loop in [giveaway_loop, payment_watcher, status_guard, api_health_monitor, autobuy_vouch_reminder]
-        if loop is not None
-    ]
-    if not loop_watchdog.is_running():
-        loop_watchdog.start()
-    
-    # Cache invites for all guilds
-    try:
-        for guild in bot.guilds:
-            try:
-                await cache_invites(guild)
-            except Exception as e:
-                print(f"⚠️  Failed to cache invites for {guild.name}: {e}")
-    except Exception as e:
-        print(f"⚠️  Error caching invites: {e}")
-    
-    # Global sync (works in bot DMs + shows after ~1 hr in servers)
-    try:
-        synced = await bot.tree.sync()
-        print(f"✅  Global sync: {len(synced)} slash command(s)")
-    except Exception as e:
-        print(f"⚠️  Global sync failed: {e}")
-    
-    # Per-guild sync — commands appear INSTANTLY in every server
-    guild_ok = 0
-    for guild in bot.guilds:
+_API_FAIL_COUNT: dict[str, int] = {}
+_API_DEAD_UNTIL: dict[str, float] = {}
+
+_CIRCUIT_COOLDOWN = 60.0
+_CIRCUIT_THRESHOLD = 3
+
+
+def _circuit_ok(
+    name: str,
+) -> bool:
+    """
+    Return True when an API is currently allowed to be called.
+    """
+
+    now = time.monotonic()
+
+    dead_until = _API_DEAD_UNTIL.get(
+        name,
+        0.0,
+    )
+
+    if dead_until <= 0:
+        return True
+
+    if now >= dead_until:
+
+        _API_DEAD_UNTIL.pop(
+            name,
+            None,
+        )
+
+        _API_FAIL_COUNT.pop(
+            name,
+            None,
+        )
+
+        return True
+
+    return False
+
+
+def _circuit_fail(
+    name: str,
+) -> None:
+    """
+    Record an API failure.
+
+    After three consecutive failures the circuit is opened temporarily.
+    """
+
+    count = (
+        _API_FAIL_COUNT.get(name, 0)
+        + 1
+    )
+
+    _API_FAIL_COUNT[name] = count
+
+    if count >= _CIRCUIT_THRESHOLD:
+
+        _API_DEAD_UNTIL[name] = (
+            time.monotonic()
+            + _CIRCUIT_COOLDOWN
+        )
+
+        print(
+            f"⚡ Circuit breaker TRIPPED for "
+            f"'{name}' — pausing for "
+            f"{int(_CIRCUIT_COOLDOWN)}s"
+        )
+
+
+def _circuit_success(
+    name: str,
+) -> None:
+    """
+    Reset the failure counter for an API.
+    """
+
+    _API_FAIL_COUNT.pop(
+        name,
+        None,
+    )
+
+    _API_DEAD_UNTIL.pop(
+        name,
+        None,
+    )
+
+
+# ============================================================================
+# COG LOADING
+# ============================================================================
+
+_COGS_LOADED = False
+
+
+def _cogs_directory() -> Path:
+    """
+    Return the project's cogs directory.
+    """
+
+    return (
+        Path(__file__).resolve().parent.parent
+        / "cogs"
+    )
+
+
+def _discover_cogs() -> list[str]:
+    """
+    Discover all Python files inside cogs/.
+
+    __init__.py and private files are ignored.
+    """
+
+    directory = _cogs_directory()
+
+    if not directory.exists():
+        raise FileNotFoundError(
+            f"Cogs directory does not exist: {directory}"
+        )
+
+    names: list[str] = []
+
+    for path in sorted(
+        directory.glob("*.py")
+    ):
+
+        filename = path.name
+
+        if filename.startswith("_"):
+            continue
+
+        if filename == "__init__.py":
+            continue
+
+        names.append(
+            f"cogs.{path.stem}"
+        )
+
+    return names
+
+
+async def load_all_cogs() -> list[str]:
+    """
+    Load every Cog exactly once.
+
+    IMPORTANT:
+    This function does NOT manually import classes/functions from Cogs after
+    loading them. That old architecture caused circular dependencies and
+    undefined globals.
+
+    Each Cog must expose exactly:
+
+        async def setup(bot):
+            ...
+
+    """
+
+    global _COGS_LOADED
+
+    if _COGS_LOADED:
+        print(
+            "[cogs] Cogs are already loaded; skipping duplicate load."
+        )
+
+        return list(
+            bot.extensions.keys()
+        )
+
+    loaded: list[str] = []
+    failed: list[tuple[str, Exception]] = []
+
+    for extension in _discover_cogs():
+
+        if extension in bot.extensions:
+            print(
+                f"[cogs] Already loaded: {extension}"
+            )
+            continue
+
         try:
-            await bot.tree.sync(guild=guild)
-            guild_ok += 1
-        except Exception as e:
-            print(f"⚠️  Guild sync failed for {guild.name}: {e}")
-    print(f"✅  Guild sync complete: {guild_ok}/{len(bot.guilds)} server(s)")
-    print(f"✅  {bot.user}  |  {len(bot.guilds)} guild(s)  |  Prefix: {PREFIX}")
 
+            await bot.load_extension(
+                extension
+            )
 
+            loaded.append(
+                extension
+            )
 
+            print(
+                f"  • Extension loaded: {extension}"
+            )
 
-@bot.event
-async def on_command_error(ctx, err):
-    # Silently ignore unknown commands — users (and other bots) may type anything.
-    if isinstance(err, commands.CommandNotFound):
-        return
+        except Exception as exc:
 
-    table = {
-        commands.MissingPermissions:      "❌  You don't have permission to run this command.",
-        commands.MemberNotFound:          "❌  Member not found — try mentioning them or using their ID.",
-        commands.MissingRequiredArgument: f"❌  Missing argument: `{getattr(getattr(err,'param',None),'name','?')}`.",
-        commands.BadArgument:             "❌  Invalid argument — check your input.",
-        commands.CommandOnCooldown:       f"⏳  Slow down! Retry in `{getattr(err,'retry_after',0):.1f}s`.",
-        commands.CheckFailure:            "❌  You don't meet the requirements for this command.",
-    }
-    msg = next((v for t, v in table.items() if isinstance(err, t)), None)
-    if msg:
-        await ctx.send(embed=discord.Embed(description=msg, color=C["danger"]))
-    else:
-        # Log unhandled errors to console without crashing the bot.
-        import traceback
-        print(f"⚠️  Unhandled command error in '{ctx.command}': {err!r}")
-        traceback.print_exception(type(err), err, err.__traceback__)
+            failed.append(
+                (
+                    extension,
+                    exc,
+                )
+            )
 
+            print(
+                f"❌ Failed to load extension "
+                f"{extension}: {exc!r}"
+            )
 
-@bot.tree.error
-async def on_app_command_error(
-    interaction: discord.Interaction,
-    error: discord.app_commands.AppCommandError,
-):
-    """Global slash-command error handler — guarantees the interaction always gets a response."""
+            traceback.print_exc()
 
-    # ── Command signature mismatch (shows as "outdated" on Discord client) ──
-    if isinstance(error, discord.app_commands.errors.CommandNotFound) or \
-       "CommandSignatureMismatch" in type(error).__name__:
-        msg = (
-            "⚠️  **This command was recently updated.**\n\n"
-            "Discord is still syncing the new version — usually takes **1–5 minutes**.\n"
-            "**Fix:** Close and reopen Discord, or type the command name fresh instead of using autocomplete."
+    if failed:
+
+        print(
+            "\n❌ Cog loading completed with errors:"
         )
-    else:
-        cause = error.__cause__ or error
-        msg = f"❌ Something went wrong: `{type(cause).__name__}: {cause}`"
 
-    try:
-        if interaction.response.is_done():
-            await interaction.followup.send(
-                embed=discord.Embed(description=msg, color=C["warn"]),
-                ephemeral=True,
+        for extension, error in failed:
+
+            print(
+                f"   • {extension}: "
+                f"{type(error).__name__}: {error}"
             )
-        else:
-            await interaction.response.send_message(
-                embed=discord.Embed(description=msg, color=C["warn"]),
-                ephemeral=True,
-            )
-    except Exception:
-        pass
+
+        # Do NOT pretend the bot is fully healthy.
+        #
+        # We still allow the remaining valid Cogs to run, but deployment logs
+        # clearly show which extensions failed.
+
+    _COGS_LOADED = True
+
+    print(
+        f"[cogs] Loaded {len(loaded)} extension(s), "
+        f"{len(failed)} failed."
+    )
+
+    return loaded
 
 
-
-@bot.event
-async def on_error(event: str, *args, **kwargs) -> None:
-    """Catch any unhandled exception in a bot event — log it, never crash."""
-    import traceback
-    print(f"⚠️  Unhandled exception in event '{event}':")
-    traceback.print_exc()
-
-
-def _asyncio_exception_handler(loop, context) -> None:
-    """Catch unhandled exceptions from asyncio tasks (create_task) — log only, never crash."""
-    exc = context.get("exception")
-    msg = context.get("message", "Unknown asyncio error")
-    if exc is not None:
-        import traceback
-        print(f"⚠️  Unhandled asyncio task exception — {msg}: {exc!r}")
-        traceback.print_exception(type(exc), exc, exc.__traceback__)
-    else:
-        print(f"⚠️  Asyncio loop error — {msg}")
-
+# ============================================================================
+# BOT-WIDE STATUS TASK
+# ============================================================================
 
 _STATUS_ROTATION = [
     "Managing .gg/bos",
@@ -409,24 +513,43 @@ _STATUS_ROTATION = [
     "Everything's Going Good",
     "Best Services at .gg/bos",
 ]
-_status_index: int = 0
+
+_status_index = 0
 
 
 @tasks.loop(seconds=7)
 async def status_guard():
+    """
+    Rotate the bot's presence.
+    """
+
     global _status_index
+
     try:
+
+        if not bot.is_ready():
+            return
+
+        activity = discord.Game(
+            name=_STATUS_ROTATION[
+                _status_index
+            ]
+        )
+
         await bot.change_presence(
             status=discord.Status.online,
-            activity=discord.Activity(
-                type=discord.ActivityType.playing,
-                name=_STATUS_ROTATION[_status_index],
-            ),
+            activity=activity,
         )
-        _status_index = (_status_index + 1) % len(_STATUS_ROTATION)
-    except Exception:
-        pass
-        pass
+
+        _status_index = (
+            _status_index + 1
+        ) % len(_STATUS_ROTATION)
+
+    except Exception as exc:
+
+        print(
+            f"[status] Failed to update presence: {exc!r}"
+        )
 
 
 @status_guard.before_loop
@@ -435,128 +558,66 @@ async def _before_status_guard():
 
 
 @status_guard.error
-async def _status_guard_error(exc: BaseException):
-    print(f"⚠️  status_guard crashed: {exc!r} — restarting in 10 s")
+async def _status_guard_error(
+    error: BaseException,
+):
+    print(
+        f"⚠️ status_guard crashed: "
+        f"{error!r}"
+    )
+
     await asyncio.sleep(10)
+
     if not status_guard.is_running():
-        status_guard.restart()
 
-
-# ── API Health Monitor — tests all blockchain APIs every 5 min ──────────────
-# Resets circuit-breaker counters for APIs that have recovered,
-# and prints a status summary so bot owners can see which APIs are alive.
-
-@tasks.loop(minutes=5)
-async def api_health_monitor():
-    """Periodically probe every blockchain API and reset circuit breakers for ones that recovered."""
-    headers = {"User-Agent": "Mozilla/5.0 BloodOathBot/1.0"}
-    probes: dict[str, str] = {
-        "blockcypher_ltc_bal":   "https://api.blockcypher.com/v1/ltc/main",
-        "blockchair_ltc_bal":    "https://api.blockchair.com/litecoin/stats",
-        "litecoinspace_ltc_bal": "https://litecoinspace.org/api/blocks/tip/height",
-        "blockcypher_ltc_tx":    "https://api.blockcypher.com/v1/ltc/main",
-        "blockchair_ltc_tx":     "https://api.blockchair.com/litecoin/stats",
-        "litecoinspace_ltc_tx":  "https://litecoinspace.org/api/blocks/tip/height",
-    }
-    results: list[str] = []
-    async with aiohttp.ClientSession(headers=headers) as s:
-        for name, url in probes.items():
-            if _circuit_ok(name):
-                results.append(f"✅  {name}")
-                continue
-            # Circuit is open — probe to see if the API has recovered
-            try:
-                async with s.get(url, timeout=aiohttp.ClientTimeout(total=8)) as r:
-                    if r.status == 200:
-                        _circuit_success(name)
-                        results.append(f"♻️  {name}  ← recovered, circuit reset")
-                    else:
-                        results.append(f"⛔  {name}  (HTTP {r.status})")
-            except Exception as exc:
-                results.append(f"⛔  {name}  ({type(exc).__name__})")
-    print("🔍  API Health Monitor:\n  " + "\n  ".join(results))
-
-
-@api_health_monitor.before_loop
-async def _before_api_health_monitor():
-    await bot.wait_until_ready()
-
-
-@api_health_monitor.error
-async def _api_health_monitor_error(exc: BaseException):
-    print(f"⚠️  api_health_monitor crashed: {exc!r} — restarting in 30 s")
-    await asyncio.sleep(30)
-    if not api_health_monitor.is_running():
-        api_health_monitor.restart()
-
-
-# ── AutoBuy vouch reminder — DMs buyers every 30 min if they haven't vouched ─
-
-@tasks.loop(minutes=30)
-async def autobuy_vouch_reminder():
-    """Every 30 minutes, DM every AutoBuy buyer who still has a pending vouch."""
-    now = datetime.datetime.now(datetime.timezone.utc)
-    for cid, v in list(_pending_vouches.items()):
-        if not v.get("is_autobuy"):
-            continue
-        buyer_id = v.get("buyer_id")
-        guild_id = v.get("guild_id")
-        if not buyer_id or not guild_id:
-            continue
-        # If the ticket channel is gone the vouch is moot — clean up
-        _g = bot.get_guild(guild_id)
-        if not _g:
-            continue
-        ticket_ch = _g.get_channel(cid)
-        if not ticket_ch:
-            _pending_vouches.pop(cid, None)
-            continue
-        # Send (or re-send) the reminder DM
         try:
-            buyer = _g.get_member(buyer_id) or await bot.fetch_user(buyer_id)
-            vouch_ch  = _g.get_channel(VOUCH_CHANNEL_ID)
-            ch_link   = vouch_ch.jump_url if vouch_ch else f"<#{VOUCH_CHANNEL_ID}>"
-            vouch_fmt = v.get("format", "")
-            await buyer.send(
-                f"⭐ **Vouch Reminder** — you haven't left a vouch yet!\n\n"
-                f"Please copy the message below and paste it in {ch_link}:\n\n"
-                f"`{vouch_fmt}`\n\n"
-                f"Your AutoBuy ticket will close automatically once you vouch. "
-                f"Thank you! 🙏"
+            status_guard.restart()
+        except Exception as exc:
+            print(
+                f"[status] Failed to restart: {exc!r}"
             )
-            v["last_reminded"] = now.isoformat()
-        except Exception:
-            pass
 
 
-@autobuy_vouch_reminder.before_loop
-async def _before_autobuy_vouch_reminder():
-    await bot.wait_until_ready()
+# ============================================================================
+# LOOP WATCHDOG
+# ============================================================================
 
-
-@autobuy_vouch_reminder.error
-async def _autobuy_vouch_reminder_error(exc: BaseException):
-    print(f"⚠️  autobuy_vouch_reminder crashed: {exc!r} — restarting in 60 s")
-    await asyncio.sleep(60)
-    if not autobuy_vouch_reminder.is_running():
-        autobuy_vouch_reminder.restart()
-
-
-# ── Loop watchdog — revives any stopped loop every 60 seconds ──────────────
-
-_MANAGED_LOOPS = []  # populated in on_ready after loops are defined
+_MANAGED_LOOPS: list[tasks.Loop] = []
 
 
 @tasks.loop(seconds=60)
 async def loop_watchdog():
-    """Checks all background task loops every 60 s and restarts any that stopped."""
-    for loop in _MANAGED_LOOPS:
-        if not loop.is_running():
-            print(f"⚠️  loop_watchdog: {loop.coro.__name__} was stopped — restarting")
-            try:
+    """
+    Check registered background loops and restart stopped loops.
+
+    Cogs should register their own loops only if necessary. This watchdog is
+    intentionally conservative and never creates a loop that doesn't exist.
+    """
+
+    for loop in list(_MANAGED_LOOPS):
+
+        try:
+
+            if not loop.is_running():
+
+                print(
+                    f"⚠️ loop_watchdog: "
+                    f"{getattr(loop.coro, '__name__', 'unknown')} "
+                    f"stopped; restarting."
+                )
+
                 loop.restart()
-            except Exception as exc:
-                print(f"⚠️  loop_watchdog: failed to restart {loop.coro.__name__}: {exc!r}")
+
+        except RuntimeError:
+            # Loop may have been cancelled/unloaded.
+            continue
+
+        except Exception as exc:
+
+            print(
+                f"⚠️ loop_watchdog error: "
+                f"{exc!r}"
+            )
 
 
 @loop_watchdog.before_loop
@@ -565,106 +626,566 @@ async def _before_loop_watchdog():
 
 
 @loop_watchdog.error
-async def _loop_watchdog_error(exc: BaseException):
-    print(f"⚠️  loop_watchdog itself crashed: {exc!r} — restarting in 15 s")
+async def _loop_watchdog_error(
+    error: BaseException,
+):
+    print(
+        f"⚠️ loop_watchdog crashed: "
+        f"{error!r}"
+    )
+
     await asyncio.sleep(15)
+
     if not loop_watchdog.is_running():
-        loop_watchdog.restart()
+
+        try:
+            loop_watchdog.restart()
+        except Exception as exc:
+            print(
+                f"[watchdog] Failed to restart: {exc!r}"
+            )
 
 
-# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-#  AUTOMOD — MESSAGE CHECKS
-#  Called from on_message. Runs all per-message protection rules.
-# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+# ============================================================================
+# COMMAND ERROR HANDLER
+# ============================================================================
+
+@bot.event
+async def on_command_error(
+    ctx: commands.Context,
+    error: commands.CommandError,
+):
+    """
+    Global prefix-command error handler.
+    """
+
+    # Commands can be wrapped by CommandInvokeError.
+    original = getattr(
+        error,
+        "original",
+        error,
+    )
+
+    if isinstance(
+        error,
+        commands.CommandNotFound,
+    ):
+        return
+
+    if isinstance(
+        error,
+        commands.MissingPermissions,
+    ):
+
+        message = (
+            "❌ You don't have permission "
+            "to run this command."
+        )
+
+    elif isinstance(
+        error,
+        commands.NoPrivateMessage,
+    ):
+
+        message = (
+            "❌ This command can only be "
+            "used inside a server."
+        )
+
+    elif isinstance(
+        error,
+        commands.MemberNotFound,
+    ):
+
+        message = (
+            "❌ Member not found. "
+            "Try mentioning them or using their ID."
+        )
+
+    elif isinstance(
+        error,
+        commands.MissingRequiredArgument,
+    ):
+
+        argument = getattr(
+            getattr(
+                error,
+                "param",
+                None,
+            ),
+            "name",
+            "?",
+        )
+
+        message = (
+            f"❌ Missing argument: `{argument}`."
+        )
+
+    elif isinstance(
+        error,
+        commands.BadArgument,
+    ):
+
+        message = (
+            "❌ Invalid argument. "
+            "Please check your input."
+        )
+
+    elif isinstance(
+        error,
+        commands.CommandOnCooldown,
+    ):
+
+        message = (
+            "⏳ Slow down! "
+            f"Try again in "
+            f"`{error.retry_after:.1f}s`."
+        )
+
+    elif isinstance(
+        error,
+        commands.CheckFailure,
+    ):
+
+        message = (
+            "❌ You don't meet the requirements "
+            "for this command."
+        )
+
+    else:
+
+        print(
+            f"⚠️ Unhandled command error in "
+            f"'{getattr(ctx.command, 'qualified_name', '?')}': "
+            f"{error!r}"
+        )
+
+        traceback.print_exception(
+            type(original),
+            original,
+            original.__traceback__,
+        )
+
+        message = (
+            "❌ Something went wrong while "
+            "executing that command."
+        )
+
+    try:
+
+        await ctx.send(
+            embed=discord.Embed(
+                description=message,
+                color=C["danger"],
+            )
+        )
+
+    except (
+        discord.Forbidden,
+        discord.HTTPException,
+    ):
+        pass
 
 
-async def load_all_cogs():
-    """Load all cogs from the cogs directory and import their top-level exports."""
-    global TicketOpenView, TicketControlView, AutoBuyPayView, AutoBuyShopView
-    global _ProofRequestView, GiveawayView, DMFeedbackView, VouchClientView
-    global _VouchStartView, ExchangeDoneConfirmView, VerifyCog
-    global giveaway_loop, payment_watcher, cache_invites
-    
-    cogs_dir = os.path.join(os.path.dirname(os.path.dirname(__file__)), "cogs")
-    for filename in os.listdir(cogs_dir):
-        if filename.endswith(".py") and not filename.startswith("__"):
-            cog_name = f"cogs.{filename[:-3]}"
-            try:
-                await bot.load_extension(cog_name)
-                print(f"  • Extension loaded: {cog_name}")
-            except Exception as e:
-                print(f"❌ Failed to load extension {cog_name}: {e}")
-                traceback.print_exc()
-    
-    # ── Import View classes and other exports from loaded cogs ──────────────
-    try:
-        from cogs.tickets import TicketOpenView as _TOV, TicketControlView as _TCV, ExchangeDoneConfirmView as _EDCV
-        TicketOpenView = _TOV
-        TicketControlView = _TCV
-        ExchangeDoneConfirmView = _EDCV
-    except ImportError as e:
-        print(f"⚠️  Failed to import ticket views: {e}")
-    
-    try:
-        from cogs.autobuy import AutoBuyPayView as _ABPV, AutoBuyShopView as _ABSV
-        AutoBuyPayView = _ABPV
-        AutoBuyShopView = _ABSV
-    except ImportError as e:
-        print(f"⚠️  Failed to import autobuy views: {e}")
-    
-    try:
-        from cogs.vouch import _ProofRequestView as _PRV, VouchClientView as _VCV, _VouchStartView as _VSV
-        _ProofRequestView = _PRV
-        VouchClientView = _VCV
-        _VouchStartView = _VSV
-    except ImportError as e:
-        print(f"⚠️  Failed to import vouch views: {e}")
-    
-    try:
-        from cogs.giveaways import GiveawayView as _GV, giveaway_loop as _gl
-        GiveawayView = _GV
-        giveaway_loop = _gl
-    except ImportError as e:
-        print(f"⚠️  Failed to import giveaway views/loops: {e}")
-    
-    try:
-        from cogs.utility import DMFeedbackView as _DFV
-        DMFeedbackView = _DFV
-    except ImportError as e:
-        print(f"⚠️  Failed to import utility views: {e}")
-    
-    try:
-        from cogs.verification import VerifyCog as _VC
-        VerifyCog = _VC
-    except ImportError as e:
-        print(f"⚠️  Failed to import verification cog: {e}")
-    
-    try:
-        from cogs.autobuy import payment_watcher as _pw
-        payment_watcher = _pw
-    except ImportError as e:
-        print(f"⚠️  Failed to import payment_watcher: {e}")
-    
-    try:
-        from cogs.invites import cache_invites as _ci
-        cache_invites = _ci
-    except ImportError as e:
-        print(f"⚠️  Failed to import cache_invites: {e}")
+# ============================================================================
+# SLASH COMMAND ERROR HANDLER
+# ============================================================================
 
+@bot.tree.error
+async def on_app_command_error(
+    interaction: discord.Interaction,
+    error: discord.app_commands.AppCommandError,
+):
+    """
+    Global application-command error handler.
+    """
 
-# Fallback implementation of cache_invites if import failed
-async def _fallback_cache_invites(guild: discord.Guild):
-    """Fallback implementation to cache guild invites."""
+    if isinstance(
+        error,
+        discord.app_commands.CommandNotFound,
+    ):
+
+        message = (
+            "⚠️ This command is no longer available. "
+            "Please reopen Discord or try the command again."
+        )
+
+    elif (
+        "CommandSignatureMismatch"
+        in type(error).__name__
+    ):
+
+        message = (
+            "⚠️ This command was recently updated.\n\n"
+            "Discord may still have the old command cached. "
+            "Please wait a moment and try again."
+        )
+
+    elif isinstance(
+        error,
+        discord.app_commands.errors.CheckFailure,
+    ):
+
+        message = (
+            "❌ You don't meet the requirements "
+            "for this command."
+        )
+
+    else:
+
+        cause = getattr(
+            error,
+            "__cause__",
+            None,
+        ) or error
+
+        print(
+            f"⚠️ Unhandled slash-command error: "
+            f"{type(cause).__name__}: {cause}"
+        )
+
+        traceback.print_exception(
+            type(cause),
+            cause,
+            cause.__traceback__,
+        )
+
+        message = (
+            "❌ Something went wrong while "
+            "executing this command."
+        )
+
     try:
-        invites = await guild.invites()
-        # Just cache the info, don't store anywhere specific
-        for inv in invites:
-            pass  # invites cached in memory by discord.py
+
+        embed = discord.Embed(
+            description=message,
+            color=C["warn"],
+        )
+
+        if interaction.response.is_done():
+
+            await interaction.followup.send(
+                embed=embed,
+                ephemeral=True,
+            )
+
+        else:
+
+            await interaction.response.send_message(
+                embed=embed,
+                ephemeral=True,
+            )
+
     except Exception:
         pass
 
 
-# Use fallback if import failed
-if cache_invites is None:
-    async def cache_invites(guild: discord.Guild):
-        return await _fallback_cache_invites(guild)
+# ============================================================================
+# GLOBAL EVENT ERROR HANDLER
+# ============================================================================
+
+@bot.event
+async def on_error(
+    event: str,
+    *args: Any,
+    **kwargs: Any,
+):
+    """
+    Catch unexpected Discord event exceptions and log them.
+    """
+
+    print(
+        f"⚠️ Unhandled exception in event "
+        f"'{event}':"
+    )
+
+    traceback.print_exc()
+
+
+# ============================================================================
+# ASYNCIO EXCEPTION HANDLER
+# ============================================================================
+
+def _asyncio_exception_handler(
+    loop: asyncio.AbstractEventLoop,
+    context: dict[str, Any],
+) -> None:
+    """
+    Log unhandled asyncio task exceptions.
+    """
+
+    exception = context.get(
+        "exception"
+    )
+
+    message = context.get(
+        "message",
+        "Unknown asyncio error",
+    )
+
+    if exception is not None:
+
+        print(
+            f"⚠️ Unhandled asyncio task exception — "
+            f"{message}: {exception!r}"
+        )
+
+        traceback.print_exception(
+            type(exception),
+            exception,
+            exception.__traceback__,
+        )
+
+    else:
+
+        print(
+            f"⚠️ Asyncio loop error — "
+            f"{message}"
+        )
+
+
+# ============================================================================
+# BOT EVENTS
+# ============================================================================
+
+@bot.event
+async def on_ready():
+    """
+    Discord-ready event.
+
+    This function intentionally does NOT:
+        - load Cogs
+        - create Cogs
+        - manually import Cog classes
+        - sync commands repeatedly
+        - start Cog-owned background tasks
+
+    Those responsibilities belong to setup/startup or the relevant Cog.
+    """
+
+    print(
+        f"✅ Logged in as {bot.user} "
+        f"(ID: {getattr(bot.user, 'id', '?')})"
+    )
+
+    print(
+        f"✅ Connected to {len(bot.guilds)} guild(s)"
+    )
+
+    print(
+        f"✅ Prefix: {PREFIX}"
+    )
+
+    # Cache invites.
+    for guild in bot.guilds:
+
+        try:
+            await cache_invites(
+                guild
+            )
+        except Exception as exc:
+            print(
+                f"[invites] Failed to cache "
+                f"{guild.name}: {exc!r}"
+            )
+
+    # The presence task belongs to the core bot.
+    if not status_guard.is_running():
+
+        try:
+            status_guard.start()
+        except RuntimeError:
+            pass
+
+    # The watchdog belongs to the core bot.
+    if not loop_watchdog.is_running():
+
+        try:
+            loop_watchdog.start()
+        except RuntimeError:
+            pass
+
+    # Do not repeatedly global-sync commands on every reconnect.
+    #
+    # Slash-command synchronization is performed once in setup_hook().
+    print(
+        "[ready] Bot is ready."
+    )
+
+
+# ============================================================================
+# SETUP HOOK
+# ============================================================================
+
+@bot.event
+async def setup_hook():
+    """
+    Discord.py startup hook.
+
+    This executes on the SAME asyncio loop used by the Discord bot.
+
+    This fixes the old architecture where main.py created one event loop,
+    loaded Cogs on it, and then bot.run() created another one.
+    """
+
+    print(
+        "🔧 Running bot setup_hook..."
+    )
+
+    # Load extensions before syncing the application command tree.
+    await load_all_cogs()
+
+    # Sync application commands exactly once during startup.
+    try:
+
+        synced = await bot.tree.sync()
+
+        print(
+            f"✅ Global slash-command sync: "
+            f"{len(synced)} command(s)"
+        )
+
+    except Exception as exc:
+
+        print(
+            f"⚠️ Global slash-command sync failed: "
+            f"{exc!r}"
+        )
+
+    # Configure the active event loop for asyncio diagnostics.
+    try:
+
+        loop = asyncio.get_running_loop()
+
+        loop.set_exception_handler(
+            _asyncio_exception_handler
+        )
+
+    except RuntimeError:
+        pass
+
+    print(
+        "✅ Bot setup complete."
+    )
+
+
+# ============================================================================
+# STARTUP HELPERS
+# ============================================================================
+
+async def start_core_tasks():
+    """
+    Start only tasks owned by core.bot.
+
+    Kept as a separate function so tests and future startup code can call it
+    without duplicating task-start logic.
+    """
+
+    if not status_guard.is_running():
+
+        try:
+            status_guard.start()
+        except RuntimeError:
+            pass
+
+    if not loop_watchdog.is_running():
+
+        try:
+            loop_watchdog.start()
+        except RuntimeError:
+            pass
+
+
+async def stop_core_tasks():
+    """
+    Stop core-owned background tasks cleanly.
+    """
+
+    if status_guard.is_running():
+        status_guard.cancel()
+
+    if loop_watchdog.is_running():
+        loop_watchdog.cancel()
+
+
+# ============================================================================
+# RUNTIME HEALTH
+# ============================================================================
+
+def bot_runtime_status() -> dict[str, Any]:
+    """
+    Return a safe snapshot of bot runtime state.
+
+    Useful for diagnostics/tests.
+    """
+
+    return {
+        "ready": bot.is_ready(),
+        "closed": bot.is_closed(),
+        "guild_count": len(bot.guilds),
+        "extension_count": len(bot.extensions),
+        "cog_count": len(bot.cogs),
+        "command_count": len(bot.commands),
+        "slash_command_count": len(
+            bot.tree.get_commands()
+        ),
+        "status_guard_running": status_guard.is_running(),
+        "loop_watchdog_running": loop_watchdog.is_running(),
+    }
+
+
+# ============================================================================
+# PUBLIC EXPORTS
+# ============================================================================
+
+__all__ = [
+    # Bot
+    "bot",
+    "intents",
+
+    # Configuration
+    "PREFIX",
+    "TOKEN",
+    "VOUCH_CHANNEL_ID",
+
+    # Shared helpers
+    "send_log",
+    "try_dm",
+    "footer",
+    "ts",
+    "staff_check",
+
+    # Invites
+    "invite_cache",
+    "cache_invites",
+
+    # Circuit breaker
+    "_circuit_ok",
+    "_circuit_fail",
+    "_circuit_success",
+
+    # Cog loading
+    "load_all_cogs",
+
+    # Tasks
+    "status_guard",
+    "loop_watchdog",
+    "_MANAGED_LOOPS",
+
+    # Error handling
+    "_asyncio_exception_handler",
+
+    # Runtime
+    "start_core_tasks",
+    "stop_core_tasks",
+    "bot_runtime_status",
+
+    # Shared database state
+    "_pending_vouches",
+    "_seen_tx",
+    "_AUTOBUY_SHOP_VIEW_REGISTERED",
+    "load_data",
+    "save_data",
+    "_resolve_custom_emojis",
+    "C",
+]
