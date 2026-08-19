@@ -1,7 +1,7 @@
 """
 Central configuration for the Discord bot.
 
-This file should contain configuration/constants only.
+This file contains configuration/constants only.
 
 Do NOT put:
     - Discord bot instances
@@ -16,21 +16,12 @@ Secrets should be supplied through environment variables.
 
 from __future__ import annotations
 
-import base64
 import os
-import tempfile
 from pathlib import Path
 
 import discord
 
-TICKET_CATEGORY = int(
-    os.getenv(
-        "TICKET_CATEGORY",
-        "0",
-    )
-)
 
-TICKET_CATEGORY_ID = TICKET_CATEGORY
 # ============================================================================
 # ENVIRONMENT HELPERS
 # ============================================================================
@@ -38,8 +29,10 @@ TICKET_CATEGORY_ID = TICKET_CATEGORY
 def _env(name: str, default: str = "") -> str:
     """Read an environment variable safely."""
     value = os.getenv(name)
+
     if value is None:
         return default
+
     return value.strip()
 
 
@@ -65,6 +58,8 @@ TOKEN = _env("DISCORD_TOKEN") or _env("BOT_TOKEN")
 
 PREFIX = _env("BOT_PREFIX", ",")
 
+P = PREFIX
+
 # Optional guild ID.
 # 0 means no single-guild restriction.
 GUILD_ID = _env_int("BOT_GUILD_ID", 0)
@@ -89,10 +84,16 @@ FEEDBACK_CH_ID = _env_int(
     1488951988434767925,
 )
 
+# IMPORTANT:
+# Define VOUCH_CH_ID ONLY ONCE.
 VOUCH_CH_ID = _env_int(
     "VOUCH_CH_ID",
     1464195077097259009,
 )
+
+# Compatibility alias.
+# Some cogs may use VOUCH_CHANNEL_ID instead.
+VOUCH_CHANNEL_ID = VOUCH_CH_ID
 
 PROOFS_CH_ID = _env_int(
     "PROOFS_CH_ID",
@@ -129,15 +130,37 @@ VOUCHER_ROLE_ID = _env_int(
 # SERVER / CATEGORY CONFIGURATION
 # ============================================================================
 
+# IMPORTANT:
+# TICKET_CATEGORY is kept as the actual category NAME because your
+# ticket system appears to use the category name.
+#
+# Do NOT redefine this later as an integer.
 TICKET_CATEGORY = _env(
     "TICKET_CATEGORY",
     "╰── 「 ✦ ʙᴜʏ ᴛɪᴄᴋᴇᴛs ✦ 」──╮",
 )
 
+# Compatibility:
+# Some older cogs may expect TICKET_CATEGORY_ID.
+#
+# Only use this if TICKET_CATEGORY is configured as a numeric ID.
+# Otherwise it remains 0.
+_ticket_category_raw = _env("TICKET_CATEGORY_ID", "")
+
+if _ticket_category_raw:
+    TICKET_CATEGORY_ID = _env_int(
+        "TICKET_CATEGORY_ID",
+        0,
+    )
+else:
+    TICKET_CATEGORY_ID = 0
+
+
 EXCHANGE_CATEGORY_ID = _env_int(
     "EXCHANGE_CATEGORY_ID",
     1484134493152608266,
 )
+
 
 # AutoBuy can optionally be restricted to one guild.
 # 0 = AutoBuy available in every guild where the bot is installed.
@@ -151,7 +174,10 @@ AUTOBUY_AUTHORIZED_GUILD_ID = _env_int(
 # DATA FILES
 # ============================================================================
 
-DATA_FILE = _env("DATA_FILE", "data.json")
+DATA_FILE = _env(
+    "DATA_FILE",
+    "data.json",
+)
 
 GIVEAWAY_FILE = _env(
     "GIVEAWAY_FILE",
@@ -178,7 +204,7 @@ USER_DATA_FILE = _env(
     "user_data.json",
 )
 
-# Verification has historically used a separate SQLite database.
+# Verification SQLite database.
 VERIFY_DB_PATH = _env(
     "VERIFY_DB_PATH",
     "verify.db",
@@ -222,14 +248,7 @@ C = {
 # ============================================================================
 # TICKET CONFIGURATION
 # ============================================================================
-TICKET_CATEGORY = int(
-    os.getenv(
-        "TICKET_CATEGORY",
-        "0",
-    )
-)
 
-TICKET_CATEGORY_ID = TICKET_CATEGORY
 TICKET_TYPES = {
     "buy": {
         "label": "🛒  Purchase",
@@ -295,12 +314,6 @@ TICKET_WELCOME = {
 # COMMAND / APPLICATION COMMAND HELPERS
 # ============================================================================
 
-P = PREFIX
-
-# These are discord.py application-command decorators.
-#
-# Keeping them here preserves compatibility with the existing Cogs, which
-# currently use @_IA and @_IC.
 _IA = discord.app_commands.allowed_installs(
     guilds=True,
     users=True,
@@ -364,10 +377,12 @@ USDT_NETWORK_INFO = {
 # ============================================================================
 # WEBHOOK CONFIGURATION
 # ============================================================================
-WEBHOOK_HOST = os.getenv(
+
+WEBHOOK_HOST = _env(
     "WEBHOOK_HOST",
     "0.0.0.0",
 )
+
 WEBHOOK_SECRET = _env(
     "WEBHOOK_SECRET",
     "",
@@ -378,9 +393,9 @@ WEBHOOK_PORT = _env_int(
     5000,
 )
 
-# IMPORTANT:
-# This is only configuration state.
-# It is assigned by the runtime when the Discord bot actually starts.
+# Runtime-only variable.
+# This is NOT a Discord bot instance.
+# The runtime may assign the active asyncio loop here if legacy code needs it.
 _bot_loop = None
 
 
@@ -396,26 +411,25 @@ def _resolve_banner_gif() -> str | None:
         BANNER_GIF=/absolute/or/relative/path/to/banner.gif
 
     If no file is configured, return None.
-
-    The previous config embedded a very large base64 GIF directly in this
-    module. That made config.py unnecessarily huge and fragile. The actual
-    banner should be stored as a normal file or configured through an
-    environment variable.
     """
 
-    configured = _env("BANNER_GIF", "")
+    configured = _env(
+        "BANNER_GIF",
+        "",
+    )
 
     if configured:
+
         path = Path(configured)
 
         if path.exists() and path.is_file():
             return str(path)
 
         print(
-            f"[config] WARNING: BANNER_GIF points to a missing file: {path}"
+            "[config] WARNING: "
+            f"BANNER_GIF points to a missing file: {path}"
         )
 
-    # Optional conventional locations.
     candidates = (
         Path("assets") / "blood_oath.gif",
         Path("assets") / "banner.gif",
@@ -424,6 +438,7 @@ def _resolve_banner_gif() -> str | None:
     )
 
     for path in candidates:
+
         if path.exists() and path.is_file():
             return str(path)
 
@@ -434,21 +449,6 @@ BANNER_GIF = _resolve_banner_gif()
 
 
 # ============================================================================
-# OPTIONAL LEGACY COMPATIBILITY
-# ============================================================================
-
-# The old config generated a temporary GIF file from an embedded base64 blob.
-# We intentionally do not recreate that giant blob here.
-#
-# If a legacy Cog expects BANNER_GIF to be present, it should check:
-#
-#     if BANNER_GIF:
-#         ...
-#
-# and gracefully skip the attachment if it is None.
-
-
-# ============================================================================
 # VALIDATION
 # ============================================================================
 
@@ -456,36 +456,44 @@ def validate_config() -> list[str]:
     """
     Return configuration warnings.
 
-    This does not prevent the bot from starting because some values are
-    intentionally optional.
+    This does not prevent the bot from starting because some values
+    are intentionally optional.
     """
 
     warnings: list[str] = []
 
     if not TOKEN:
+
         warnings.append(
             "DISCORD_TOKEN/BOT_TOKEN is not configured."
         )
 
     if not PREFIX:
+
         warnings.append(
             "BOT_PREFIX is empty."
         )
 
     if WEBHOOK_PORT <= 0 or WEBHOOK_PORT > 65535:
+
         warnings.append(
-            f"WEBHOOK_PORT={WEBHOOK_PORT} is outside the valid range."
+            f"WEBHOOK_PORT={WEBHOOK_PORT} "
+            "is outside the valid range."
         )
 
     if not WEBHOOK_SECRET:
+
         warnings.append(
-            "WEBHOOK_SECRET is empty. Payment webhook authentication "
+            "WEBHOOK_SECRET is empty. "
+            "Payment webhook authentication "
             "should not be enabled without a secret."
         )
 
     if BANNER_GIF is None:
+
         warnings.append(
-            "No BANNER_GIF file was found. Banner attachments will be disabled."
+            "No BANNER_GIF file was found. "
+            "Banner attachments will be disabled."
         )
 
     return warnings
@@ -495,7 +503,10 @@ def print_config_warnings() -> None:
     """Print configuration warnings without exposing secrets."""
 
     for warning in validate_config():
-        print(f"[config] WARNING: {warning}")
+
+        print(
+            f"[config] WARNING: {warning}"
+        )
 
 
 # ============================================================================
@@ -503,6 +514,7 @@ def print_config_warnings() -> None:
 # ============================================================================
 
 __all__ = [
+
     # Discord
     "TOKEN",
     "PREFIX",
@@ -514,6 +526,7 @@ __all__ = [
     "LOG_CH_ID",
     "FEEDBACK_CH_ID",
     "VOUCH_CH_ID",
+    "VOUCH_CHANNEL_ID",
     "PROOFS_CH_ID",
 
     # Roles
@@ -524,6 +537,7 @@ __all__ = [
 
     # Server
     "TICKET_CATEGORY",
+    "TICKET_CATEGORY_ID",
     "EXCHANGE_CATEGORY_ID",
     "AUTOBUY_AUTHORIZED_GUILD_ID",
 
@@ -557,6 +571,7 @@ __all__ = [
     "USDT_NETWORK_INFO",
 
     # Webhook
+    "WEBHOOK_HOST",
     "WEBHOOK_SECRET",
     "WEBHOOK_PORT",
     "_bot_loop",

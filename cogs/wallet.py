@@ -10,9 +10,109 @@ import qrcode
 import aiohttp
 from config import PREFIX, LOG_CH_ID, STAFF_ROLE_ID
 from core.database import (
-    load_data, save_data, _accounts, _find_account, _set_account,
-    _remove_account, _ltc_usd_price, WALLETS, CURRENCY_INFO
+    load_data,
+    save_data,
+    load_user_data,
+    save_user_data,
+    _accounts,
+    _find_account,
+    _set_account,
+    _remove_account,
+    _ltc_usd_price,
+    _get_autobuy_seller_id,
+    WALLETS,
+    CURRENCY_INFO,
+    C,
 )
+from config import (
+    PREFIX,
+    LOG_CH_ID,
+    STAFF_ROLE_ID,
+    VOUCH_CH_ID,
+)
+from utils.cog_shared import (
+    bot,
+    P,
+    footer,
+    send_log,
+    register_module_commands,
+    register_module_app_commands,
+)
+async def _build_wallet_embed(wallet: str) -> discord.Embed:
+    """
+    Build the wallet information embed.
+
+    `wallet` is the wallet/currency key used by the existing
+    wallet views and commands.
+    """
+
+    wallet = str(wallet).upper()
+
+    info = CURRENCY_INFO.get(
+        wallet,
+        {},
+    )
+
+    name = info.get(
+        "name",
+        wallet,
+    )
+
+    emoji = info.get(
+        "emoji",
+        "💰",
+    )
+
+    color = info.get(
+        "color",
+        C.get("teal", 0x2F80ED),
+    )
+
+    embed = discord.Embed(
+        title=f"{emoji} {name} Wallet",
+        color=color,
+        timestamp=datetime.datetime.now(
+            datetime.timezone.utc
+        ),
+    )
+
+    # --------------------------------------------------------
+    # Wallet information
+    # --------------------------------------------------------
+
+    addresses = WALLETS.get(
+        wallet,
+        {},
+    )
+
+    if isinstance(addresses, dict):
+
+        for network, address in addresses.items():
+
+            if not address:
+                continue
+
+            embed.add_field(
+                name=f"📍 {network}",
+                value=f"`{address}`",
+                inline=False,
+            )
+
+    elif addresses:
+
+        embed.add_field(
+            name="📍 Address",
+            value=f"`{addresses}`",
+            inline=False,
+        )
+
+    embed.set_footer(
+        text=footer(
+            "Blood Oath Wallet"
+        )
+    )
+
+    return embed
 
 class WalletDetailView(discord.ui.View):
     """Row 0: Copy LTC / BTC / USDT / SOL  |  Row 1: Switch wallet + Refresh."""
@@ -315,43 +415,777 @@ def _usdt_get_addr(usdt_d: dict, network: str) -> str | None:
 
 
 
+
+# ============================================================
+# WALLET-LOCAL SHARED HELPERS
+# ============================================================
+
+import time as _time
+
+
+_API_FAIL_COUNT: dict[str, int] = {}
+_API_DEAD_UNTIL: dict[str, float] = {}
+_CIRCUIT_COOLDOWN = 60.0
+_CIRCUIT_THRESHOLD = 3
+
+
+def _circuit_ok(name: str) -> bool:
+    until = _API_DEAD_UNTIL.get(name, 0.0)
+    if until == 0.0:
+        return True
+    if _time.time() > until:
+        _API_DEAD_UNTIL.pop(name, None)
+        _API_FAIL_COUNT.pop(name, None)
+        return True
+    return False
+
+
+def _circuit_fail(name: str) -> None:
+    count = _API_FAIL_COUNT.get(name, 0) + 1
+    _API_FAIL_COUNT[name] = count
+    if count >= _CIRCUIT_THRESHOLD:
+        _API_DEAD_UNTIL[name] = _time.time() + _CIRCUIT_COOLDOWN
+
+
+def _circuit_success(name: str) -> None:
+    _API_FAIL_COUNT.pop(name, None)
+    _API_DEAD_UNTIL.pop(name, None)
+
+
+def ts() -> str:
+    return datetime.datetime.now(
+        datetime.timezone.utc
+    ).strftime("%d %b %Y · %H:%M UTC")
+
+
+def make_qr(content: str, fname: str = "qr.png") -> discord.File:
+    qr = qrcode.QRCode(
+        version=1,
+        error_correction=qrcode.constants.ERROR_CORRECT_H,
+        box_size=10,
+        border=4,
+    )
+    qr.add_data(content)
+    qr.make(fit=True)
+    img = qr.make_image(
+        fill_color="black",
+        back_color="white",
+    )
+    buf = io.BytesIO()
+    img.save(buf, "PNG")
+    buf.seek(0)
+    return discord.File(buf, fname)
+
+
+USDT_NETWORK_INFO: dict = {
+    "ERC20": {
+        "name": "Ethereum (ERC-20)",
+        "emoji": "⟠",
+        "color": 0x627EEA,
+        "contract": "0xdAC17F958D2ee523a2206206994597C13D831ec7",
+        "api_url": "https://api.etherscan.io/api",
+        "explorer_tx": "https://etherscan.io/tx/{}",
+        "decimals": 6,
+    },
+    "TRC20": {
+        "name": "Tron (TRC-20)",
+        "emoji": "🔴",
+        "color": 0xFF0013,
+        "contract": "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t",
+        "api_url": "https://apilist.tronscanapi.com/api",
+        "explorer_tx": "https://tronscan.org/#/transaction/{}",
+        "decimals": 6,
+    },
+    "POL": {
+        "name": "Polygon (POL)",
+        "emoji": "🟣",
+        "color": 0x8247E5,
+        "contract": "0xc2132D05D31c914a87C6611C10748AEb04B58e8F",
+        "api_url": "https://api.polygonscan.com/api",
+        "explorer_tx": "https://polygonscan.com/tx/{}",
+        "decimals": 6,
+    },
+}
+
+
+async def _usdt_balance_multinet(
+    addr: str,
+    network: str,
+) -> dict | None:
+    """Fetch a USDT balance for ERC20/TRC20/POL without requiring another cog."""
+    network = network.upper()
+
+    try:
+        if network == "TRC20":
+            url = (
+                "https://apilist.tronscanapi.com/api/account"
+                f"?address={addr}"
+            )
+            async with aiohttp.ClientSession() as session:
+                async with session.get(
+                    url,
+                    timeout=aiohttp.ClientTimeout(total=12),
+                ) as response:
+                    if response.status != 200:
+                        return None
+                    data = await response.json()
+
+            for token in data.get("trc20token_balances", []):
+                if token.get("tokenAbbr", "").upper() == "USDT":
+                    raw = float(token.get("balance", 0))
+                    decimals = int(token.get("tokenDecimal", 6))
+                    return {
+                        "balance": raw / (10 ** decimals),
+                        "network": network,
+                    }
+
+            return {
+                "balance": 0.0,
+                "network": network,
+            }
+
+        if network == "POL":
+            url = (
+                "https://api.polygonscan.com/api"
+                "?module=account&action=tokenbalance"
+                f"&contractaddress={USDT_NETWORK_INFO['POL']['contract']}"
+                f"&address={addr}&tag=latest"
+            )
+        else:
+            url = (
+                "https://api.etherscan.io/api"
+                "?module=account&action=tokenbalance"
+                f"&contractaddress={USDT_NETWORK_INFO['ERC20']['contract']}"
+                f"&address={addr}&tag=latest"
+            )
+
+        async with aiohttp.ClientSession() as session:
+            async with session.get(
+                url,
+                timeout=aiohttp.ClientTimeout(total=12),
+            ) as response:
+                if response.status != 200:
+                    return None
+                data = await response.json()
+
+        result = data.get("result")
+        if result is None:
+            return None
+
+        return {
+            "balance": int(result) / 1e6,
+            "network": network,
+        }
+
+    except Exception:
+        return None
+
+
+async def _lookup_txid_ltc(txid: str) -> dict | None:
+    """Look up a Litecoin transaction using public explorers."""
+    try:
+        url = f"https://api.blockcypher.com/v1/ltc/main/txs/{txid}"
+        async with aiohttp.ClientSession() as session:
+            async with session.get(
+                url,
+                timeout=aiohttp.ClientTimeout(total=12),
+            ) as response:
+                if response.status != 200:
+                    return None
+                data = await response.json()
+
+        return {
+            "hash": data.get("hash", txid),
+            "confirmed": data.get("confirmed"),
+            "confirmations": data.get("confirmations", 0),
+            "block_height": data.get("block_height"),
+            "total": data.get("total", 0) / 1e8,
+            "fees": data.get("fees", 0) / 1e8,
+            "explorer": f"https://live.blockcypher.com/ltc/tx/{txid}/",
+        }
+
+    except Exception:
+        return None
+
+
+async def _lookup_txid_sol(txid: str) -> dict | None:
+    """Look up a Solana transaction using Solscan's public API."""
+    try:
+        url = f"https://public-api.solscan.io/transaction/detail?tx={txid}"
+        async with aiohttp.ClientSession() as session:
+            async with session.get(
+                url,
+                headers={"User-Agent": "BloodOathBot/1.0"},
+                timeout=aiohttp.ClientTimeout(total=12),
+            ) as response:
+                if response.status != 200:
+                    return None
+                data = await response.json()
+
+        return {
+            "hash": txid,
+            "status": data.get("status"),
+            "block_time": data.get("blockTime"),
+            "fee": data.get("fee"),
+            "explorer": f"https://solscan.io/tx/{txid}",
+        }
+
+    except Exception:
+        return None
+
+
+async def _lookup_txid_usdt(
+    txid: str,
+    network: str,
+) -> dict | None:
+    """Return a useful explorer record for a USDT transaction."""
+    network = network.upper()
+
+    info = USDT_NETWORK_INFO.get(network)
+    if not info:
+        return None
+
+    return {
+        "hash": txid,
+        "network": network,
+        "explorer": info["explorer_tx"].format(txid),
+    }
+
+
+# ============================================================
+# BLOCKCHAIN HELPERS COPIED FROM THE PROJECT'S VOUCH MODULE
+# ============================================================
+
+async def _btc_tx_history(addr: str, limit: int = 8) -> list:
+    """Fetch recent BTC transactions via BlockCypher."""
+    url = f"https://api.blockcypher.com/v1/btc/main/addrs/{addr}/full?limit={limit}"
+    try:
+        async with aiohttp.ClientSession() as s:
+            async with s.get(url, timeout=aiohttp.ClientTimeout(total=15)) as r:
+                if r.status != 200:
+                    return []
+                j = await r.json()
+        txs = []
+        for tx in j.get("txs", []):
+            outs_to  = sum(o["value"] for o in tx.get("outputs", []) if addr in o.get("addresses", []))
+            ins_from = sum(inp.get("output_value", 0) for inp in tx.get("inputs", [])
+                          if addr in (inp.get("addresses") or []))
+            direction = "in" if outs_to > ins_from else "out"
+            amt = abs(outs_to - ins_from) / 1e8
+            txs.append({
+                "hash":          tx.get("hash", "?"),
+                "direction":     direction,
+                "amount":        amt,
+                "confirmations": tx.get("confirmations", 0),
+                "at":            tx.get("received", "")[:19].replace("T", " "),
+            })
+        return txs
+    except Exception:
+        return []
+
+
+async def _ltc_tx_history(addr: str, limit: int = 8) -> list:
+    """Fetch recent LTC transactions.
+    Primary: BlockCypher.  Fallback 1: Blockchair.  Fallback 2: SoChain.
+    All three guarded by the circuit breaker.
+    """
+    headers = {"User-Agent": "Mozilla/5.0 BloodOathBot/1.0"}
+
+    def _parse_blockcypher(j: dict) -> list:
+        txs = []
+        for tx in j.get("txs", []):
+            outs_to  = sum(o["value"] for o in tx.get("outputs", []) if addr in o.get("addresses", []))
+            ins_from = sum(inp.get("output_value", 0) for inp in tx.get("inputs", [])
+                          if addr in (inp.get("addresses") or []))
+            direction = "in" if outs_to > ins_from else "out"
+            amt = abs(outs_to - ins_from) / 1e8
+            txs.append({
+                "hash":          tx.get("hash", "?"),
+                "direction":     direction,
+                "amount":        amt,
+                "confirmations": tx.get("confirmations", 0),
+                "at":            tx.get("received", "")[:19].replace("T", " "),
+            })
+        return txs
+
+    # ── Primary: BlockCypher ────────────────────────────────────────────────
+    if _circuit_ok("blockcypher_ltc_tx"):
+        try:
+            url = f"https://api.blockcypher.com/v1/ltc/main/addrs/{addr}/full?limit={limit}"
+            async with aiohttp.ClientSession(headers=headers) as s:
+                async with s.get(url, timeout=aiohttp.ClientTimeout(total=15)) as r:
+                    if r.status == 429:
+                        _circuit_fail("blockcypher_ltc_tx")
+                    elif r.status == 200:
+                        j = await r.json()
+                        result = _parse_blockcypher(j)
+                        if result:
+                            _circuit_success("blockcypher_ltc_tx")
+                            return result
+                    else:
+                        _circuit_fail("blockcypher_ltc_tx")
+        except Exception:
+            _circuit_fail("blockcypher_ltc_tx")
+
+    # ── Fallback 1: Blockchair ───────────────────────────────────────────────
+    if _circuit_ok("blockchair_ltc_tx"):
+        try:
+            url2 = (f"https://api.blockchair.com/litecoin/dashboards/address/{addr}"
+                    f"?transaction_details=true&limit={limit}")
+            async with aiohttp.ClientSession(headers=headers) as s:
+                async with s.get(url2, timeout=aiohttp.ClientTimeout(total=15)) as r:
+                    if r.status == 429 or r.status == 402:
+                        _circuit_fail("blockchair_ltc_tx")
+                    elif r.status == 200:
+                        j    = await r.json()
+                        data = (j.get("data") or {}).get(addr, {})
+                        txs  = []
+                        for tx in (data.get("transactions") or [])[:limit]:
+                            delta     = tx.get("balance_change", 0)
+                            amt       = abs(delta) / 1e8
+                            direction = "in" if delta > 0 else "out"
+                            ts_raw    = tx.get("time", "")[:19].replace("T", " ")
+                            txs.append({
+                                "hash":          tx.get("hash", "?"),
+                                "direction":     direction,
+                                "amount":        amt,
+                                "confirmations": 1 if tx.get("block_id") else 0,
+                                "at":            ts_raw,
+                            })
+                        if txs:
+                            _circuit_success("blockchair_ltc_tx")
+                            return txs
+                    else:
+                        _circuit_fail("blockchair_ltc_tx")
+        except Exception:
+            _circuit_fail("blockchair_ltc_tx")
+
+    # ── Fallback 2: LitecoinSpace (mempool.space fork, free, no key) ────────
+    if _circuit_ok("litecoinspace_ltc_tx"):
+        try:
+            url3 = f"https://litecoinspace.org/api/address/{addr}/txs"
+            async with aiohttp.ClientSession(headers=headers) as s:
+                async with s.get(url3, timeout=aiohttp.ClientTimeout(total=15)) as r:
+                    if r.status == 200:
+                        raw_txs = await r.json()
+                        _circuit_success("litecoinspace_ltc_tx")
+                        txs = []
+                        for tx in (raw_txs or [])[:limit]:
+                            # vout: sum outputs whose scriptpubkey_address matches our addr
+                            received = sum(
+                                v.get("value", 0) for v in tx.get("vout", [])
+                                if v.get("scriptpubkey_address") == addr
+                            )
+                            # vin: sum inputs where prevout belonged to our addr
+                            spent = sum(
+                                inp.get("prevout", {}).get("value", 0)
+                                for inp in tx.get("vin", [])
+                                if inp.get("prevout", {}).get("scriptpubkey_address") == addr
+                            )
+                            net   = received - spent
+                            confs = tx.get("status", {}).get("block_height", None)
+                            txs.append({
+                                "hash":          tx.get("txid", "?"),
+                                "direction":     "in" if net > 0 else "out",
+                                "amount":        abs(net) / 1e8,
+                                "confirmations": 1 if confs else 0,
+                                "at":            "",
+                            })
+                        if txs:
+                            return txs
+                    else:
+                        _circuit_fail("litecoinspace_ltc_tx")
+        except Exception:
+            _circuit_fail("litecoinspace_ltc_tx")
+
+    return []
+
+
+async def _usdt_erc20_tx_history(addr: str, limit: int = 8) -> list:
+    """Fetch recent USDT ERC-20 transactions via Etherscan (direction/at format).
+    NOTE: renamed from _usdt_tx_history to avoid shadowing the 3-arg version at
+    line ~1997 which is used by /txh and returns {hash, amount, time, label, explorer}.
+    """
+    usdt_contract = "0xdAC17F958D2ee523a2206206994597C13D831ec7"
+    url = (
+        f"https://api.etherscan.io/api?module=account&action=tokentx"
+        f"&contractaddress={usdt_contract}&address={addr}"
+        f"&sort=desc&offset={limit}&page=1"
+    )
+    try:
+        async with aiohttp.ClientSession() as s:
+            async with s.get(url, timeout=aiohttp.ClientTimeout(total=15)) as r:
+                if r.status != 200:
+                    return []
+                j = await r.json()
+        if j.get("status") != "1":
+            return []
+        txs = []
+        for tx in j.get("result", [])[:limit]:
+            direction = "in" if tx.get("to", "").lower() == addr.lower() else "out"
+            decimals  = int(tx.get("tokenDecimal", 6))
+            amt       = int(tx.get("value", 0)) / (10 ** decimals)
+            ts_str    = datetime.datetime.utcfromtimestamp(int(tx.get("timeStamp", 0))).strftime("%Y-%m-%d %H:%M")
+            txs.append({
+                "hash":          tx.get("hash", "?"),
+                "direction":     direction,
+                "amount":        amt,
+                "confirmations": int(tx.get("confirmations", 0)),
+                "at":            ts_str,
+            })
+        return txs
+    except Exception:
+        return []
+
+
+async def _sol_tx_history(addr: str, limit: int = 8) -> list:
+    """Fetch recent Solana transactions with real SOL amounts via mainnet-beta RPC.
+    Step 1: getSignaturesForAddress  →  get list of sigs.
+    Step 2: concurrent getTransaction for each sig  →  pre/post balances → actual amount.
+    """
+    rpc = "https://api.mainnet-beta.solana.com"
+    try:
+        async with aiohttp.ClientSession() as s:
+            # ── Step 1: get signatures ────────────────────────────────────────
+            async with s.post(
+                rpc,
+                json={"jsonrpc": "2.0", "id": 1, "method": "getSignaturesForAddress",
+                      "params": [addr, {"limit": limit}]},
+                timeout=aiohttp.ClientTimeout(total=15),
+            ) as r:
+                if r.status != 200:
+                    return []
+                j = await r.json()
+            sig_infos = j.get("result", [])
+            if not sig_infos:
+                return []
+
+            # ── Step 2: fetch all TX details concurrently ─────────────────────
+            async def _fetch_tx(sig_info: dict) -> dict:
+                sig     = sig_info.get("signature", "?")
+                ts_unix = sig_info.get("blockTime")
+                ts_str  = (datetime.datetime.utcfromtimestamp(ts_unix).strftime("%Y-%m-%d %H:%M")
+                           if ts_unix else "?")
+                err     = sig_info.get("err")
+                amount  = None
+                direction = "?"
+                try:
+                    async with s.post(
+                        rpc,
+                        json={"jsonrpc": "2.0", "id": 2, "method": "getTransaction",
+                              "params": [sig, {"encoding": "json",
+                                               "maxSupportedTransactionVersion": 0}]},
+                        timeout=aiohttp.ClientTimeout(total=10),
+                    ) as r2:
+                        td = await r2.json()
+                    res  = td.get("result") or {}
+                    meta = res.get("meta") or {}
+                    pre_bals  = meta.get("preBalances", [])
+                    post_bals = meta.get("postBalances", [])
+                    msg_data  = (res.get("transaction") or {}).get("message") or {}
+                    accounts  = msg_data.get("accountKeys") or []
+                    for idx, acct in enumerate(accounts):
+                        acct_key = acct if isinstance(acct, str) else (acct.get("pubkey") or "")
+                        if acct_key == addr:
+                            if idx < len(pre_bals) and idx < len(post_bals):
+                                diff  = post_bals[idx] - pre_bals[idx]
+                                fee   = meta.get("fee", 0) if idx == 0 else 0
+                                amount = abs(diff + fee) / 1e9   # exclude fee for sender
+                                direction = "in" if diff > 0 else "out"
+                            break
+                except Exception:
+                    pass
+                return {"hash": sig, "direction": direction, "amount": amount,
+                        "confirmations": 0 if err else 1, "at": ts_str, "err": err}
+
+            tasks = [_fetch_tx(si) for si in sig_infos]
+            results = await asyncio.gather(*tasks)
+            return list(results)
+    except Exception:
+        return []
+
+
+async def _sol_balance(addr: str) -> dict | None:
+    """Fetch SOL balance with both finalized (confirmed) and processed (pending) amounts."""
+    url = "https://api.mainnet-beta.solana.com"
+    try:
+        async with aiohttp.ClientSession() as s:
+            async with s.post(
+                url,
+                json={"jsonrpc": "2.0", "id": 1, "method": "getBalance",
+                      "params": [addr, {"commitment": "finalized"}]},
+                timeout=aiohttp.ClientTimeout(total=12),
+            ) as r:
+                j_fin = await r.json()
+            async with s.post(
+                url,
+                json={"jsonrpc": "2.0", "id": 2, "method": "getBalance",
+                      "params": [addr, {"commitment": "processed"}]},
+                timeout=aiohttp.ClientTimeout(total=12),
+            ) as r:
+                j_proc = await r.json()
+        confirmed = j_fin.get("result", {}).get("value")
+        processed = j_proc.get("result", {}).get("value")
+        if confirmed is None:
+            return None
+        return {
+            "confirmed": confirmed / 1e9,
+            "processed": processed / 1e9 if processed is not None else confirmed / 1e9,
+        }
+    except Exception:
+        return None
+
+
+async def _sol_get_sigs(addr: str, limit: int = 10) -> list[str]:
+    """Lightweight: fetch only transaction signatures for an address (no per-tx RPC calls)."""
+    url = "https://api.mainnet-beta.solana.com"
+    try:
+        async with aiohttp.ClientSession() as s:
+            async with s.post(
+                url,
+                json={
+                    "jsonrpc": "2.0", "id": 1,
+                    "method": "getSignaturesForAddress",
+                    "params": [addr, {"limit": limit, "commitment": "confirmed"}],
+                },
+                timeout=aiohttp.ClientTimeout(total=12),
+            ) as r:
+                j = await r.json()
+        return [item["signature"] for item in (j.get("result") or [])]
+    except Exception:
+        return []
+
+
+async def _eth_balance(addr: str) -> dict | None:
+    """Fetch ETH balance (confirmed + pending) and confirmed USDT ERC-20 balance via Etherscan."""
+    USDT_CONTRACT = "0xdAC17F958D2ee523a2206206994597C13D831ec7"
+    base = "https://api.etherscan.io/api"
+    try:
+        async with aiohttp.ClientSession() as s:
+            async with s.get(
+                f"{base}?module=account&action=balance&address={addr}&tag=latest",
+                timeout=aiohttp.ClientTimeout(total=12),
+            ) as r:
+                j_conf = await r.json()
+            async with s.get(
+                f"{base}?module=account&action=balance&address={addr}&tag=pending",
+                timeout=aiohttp.ClientTimeout(total=12),
+            ) as r:
+                j_pend = await r.json()
+            async with s.get(
+                f"{base}?module=account&action=tokenbalance"
+                f"&contractaddress={USDT_CONTRACT}&address={addr}&tag=latest",
+                timeout=aiohttp.ClientTimeout(total=12),
+            ) as r:
+                j_usdt = await r.json()
+        conf_eth = int(j_conf["result"]) / 1e18 if j_conf.get("status") == "1" else None
+        pend_eth = int(j_pend["result"]) / 1e18 if j_pend.get("status") == "1" else conf_eth
+        usdt_bal = int(j_usdt["result"]) / 1e6  if j_usdt.get("status") == "1" else None
+        return {
+            "confirmed_eth": conf_eth,
+            "pending_eth":   pend_eth,
+            "usdt":          usdt_bal,
+        }
+    except Exception:
+        return None
+
+
+async def _btc_balance(addr: str) -> dict | None:
+    """Fetch BTC balance including confirmed + unconfirmed.
+    Three sources with circuit-breaker protection:
+      1. BlockCypher   — fast, rate-limited
+      2. Blockchair    — generous free tier
+      3. mempool.space — always free, no rate limit for address stats
+    """
+    headers = {"User-Agent": "Mozilla/5.0 BloodOathBot/1.0"}
+
+    # ── Primary: BlockCypher ────────────────────────────────────────────────
+    if _circuit_ok("blockcypher_btc_bal"):
+        try:
+            url = f"https://api.blockcypher.com/v1/btc/main/addrs/{addr}/balance"
+            async with aiohttp.ClientSession(headers=headers) as s:
+                async with s.get(url, timeout=aiohttp.ClientTimeout(total=12)) as r:
+                    if r.status == 429:
+                        _circuit_fail("blockcypher_btc_bal")
+                    elif r.status == 200:
+                        j = await r.json()
+                        _circuit_success("blockcypher_btc_bal")
+                        return {
+                            "balance_btc":      j.get("balance", 0) / 1e8,
+                            "unconfirmed_btc":  j.get("unconfirmed_balance", 0) / 1e8,
+                            "total_received":   j.get("total_received", 0) / 1e8,
+                            "total_sent":       j.get("total_sent", 0) / 1e8,
+                            "n_tx":             j.get("n_tx", 0),
+                            "unconfirmed_n_tx": j.get("unconfirmed_n_txs", 0),
+                        }
+                    else:
+                        _circuit_fail("blockcypher_btc_bal")
+        except Exception:
+            _circuit_fail("blockcypher_btc_bal")
+
+    # ── Fallback 1: Blockchair ───────────────────────────────────────────────
+    if _circuit_ok("blockchair_btc_bal"):
+        try:
+            url2 = f"https://api.blockchair.com/bitcoin/dashboards/address/{addr}"
+            async with aiohttp.ClientSession(headers=headers) as s:
+                async with s.get(url2, timeout=aiohttp.ClientTimeout(total=15)) as r:
+                    if r.status in (429, 402):
+                        _circuit_fail("blockchair_btc_bal")
+                    elif r.status == 200:
+                        j    = await r.json()
+                        row  = ((j.get("data") or {}).get(addr)
+                                or (j.get("data") or {}).get(addr.lower()) or {})
+                        data = row.get("address", {})
+                        _circuit_success("blockchair_btc_bal")
+                        confirmed   = int(data.get("balance", 0))             / 1e8
+                        unconfirmed = int(data.get("unconfirmed_balance", 0)) / 1e8
+                        return {
+                            "balance_btc":      confirmed,
+                            "unconfirmed_btc":  unconfirmed,
+                            "total_received":   int(data.get("received", 0)) / 1e8,
+                            "total_sent":       int(data.get("spent", 0))    / 1e8,
+                            "n_tx":             int(data.get("transaction_count", 0)),
+                            "unconfirmed_n_tx": int(data.get("unconfirmed_transaction_count", 0)),
+                        }
+                    else:
+                        _circuit_fail("blockchair_btc_bal")
+        except Exception:
+            _circuit_fail("blockchair_btc_bal")
+
+    # ── Fallback 2: mempool.space ────────────────────────────────────────────
+    if _circuit_ok("mempoolspace_btc_bal"):
+        try:
+            url3 = f"https://mempool.space/api/address/{addr}"
+            async with aiohttp.ClientSession(headers=headers) as s:
+                async with s.get(url3, timeout=aiohttp.ClientTimeout(total=15)) as r:
+                    if r.status == 429:
+                        _circuit_fail("mempoolspace_btc_bal")
+                    elif r.status == 200:
+                        j       = await r.json()
+                        chain   = j.get("chain_stats",  {})
+                        mempool = j.get("mempool_stats", {})
+                        _circuit_success("mempoolspace_btc_bal")
+                        confirmed   = (chain.get("funded_txo_sum", 0) - chain.get("spent_txo_sum", 0)) / 1e8
+                        unconfirmed = (mempool.get("funded_txo_sum", 0) - mempool.get("spent_txo_sum", 0)) / 1e8
+                        return {
+                            "balance_btc":      confirmed,
+                            "unconfirmed_btc":  unconfirmed,
+                            "total_received":   chain.get("funded_txo_sum", 0) / 1e8,
+                            "total_sent":       chain.get("spent_txo_sum", 0)  / 1e8,
+                            "n_tx":             chain.get("tx_count", 0),
+                            "unconfirmed_n_tx": mempool.get("tx_count", 0),
+                        }
+                    else:
+                        _circuit_fail("mempoolspace_btc_bal")
+        except Exception:
+            _circuit_fail("mempoolspace_btc_bal")
+
+    return None
+
+
+async def _crypto_prices(self) -> dict:
+    """Fetch live USD prices for LTC, BTC, SOL.
+    Primary: CoinGecko (with proper User-Agent to avoid 403/429).
+    Fallback: CoinCap (no key, generous rate limit).
+    """
+    headers = {"User-Agent": "Mozilla/5.0 BloodOathBot/1.0", "Accept": "application/json"}
+
+    # ── Primary: CoinGecko ──────────────────────────────────────────────────
+    url = "https://api.coingecko.com/api/v3/simple/price?ids=litecoin,bitcoin,solana&vs_currencies=usd"
+    try:
+        async with aiohttp.ClientSession(headers=headers) as s:
+            async with s.get(url, timeout=aiohttp.ClientTimeout(total=10)) as r:
+                if r.status == 200:
+                    j = await r.json()
+                    ltc = j.get("litecoin", {}).get("usd")
+                    btc = j.get("bitcoin",  {}).get("usd")
+                    sol = j.get("solana",   {}).get("usd")
+                    if ltc and btc and sol:
+                        return {"LTC": float(ltc), "BTC": float(btc), "SOL": float(sol), "USDT": 1.0}
+    except Exception:
+        pass
+
+    # ── Fallback: CoinCap v2 ────────────────────────────────────────────────
+    try:
+        url2 = "https://api.coincap.io/v2/assets?ids=litecoin,bitcoin,solana"
+        async with aiohttp.ClientSession(headers=headers) as s:
+            async with s.get(url2, timeout=aiohttp.ClientTimeout(total=10)) as r:
+                if r.status == 200:
+                    j = await r.json()
+                    prices = {"USDT": 1.0}
+                    for asset in j.get("data", []):
+                        aid = asset.get("id", "").lower()
+                        p   = float(asset.get("priceUsd") or 0)
+                        if aid == "litecoin":  prices["LTC"] = p
+                        elif aid == "bitcoin":  prices["BTC"] = p
+                        elif aid == "solana":   prices["SOL"] = p
+                    return prices
+    except Exception:
+        pass
+
+    return {"USDT": 1.0}
+
+
+
+
 class Wallet(commands.Cog):
     def __init__(self, bot: commands.Bot):
         self.bot = bot
-        self.api_health_monitor.start()
 
     def cog_unload(self):
-        self.api_health_monitor.cancel()
+        if api_health_monitor.is_running():
+            api_health_monitor.cancel()
+
 
 @tasks.loop(minutes=5)
 async def api_health_monitor():
-    """Periodically probe every blockchain API and reset circuit breakers for ones that recovered."""
+    """Periodically probe blockchain APIs and reset recovered circuit breakers."""
     headers = {"User-Agent": "Mozilla/5.0 BloodOathBot/1.0"}
     probes: dict[str, str] = {
-        "blockcypher_ltc_bal":   "https://api.blockcypher.com/v1/ltc/main",
-        "blockchair_ltc_bal":    "https://api.blockchair.com/litecoin/stats",
+        "blockcypher_ltc_bal": "https://api.blockcypher.com/v1/ltc/main",
+        "blockchair_ltc_bal": "https://api.blockchair.com/litecoin/stats",
         "litecoinspace_ltc_bal": "https://litecoinspace.org/api/blocks/tip/height",
-        "blockcypher_ltc_tx":    "https://api.blockcypher.com/v1/ltc/main",
-        "blockchair_ltc_tx":     "https://api.blockchair.com/litecoin/stats",
-        "litecoinspace_ltc_tx":  "https://litecoinspace.org/api/blocks/tip/height",
+        "blockcypher_ltc_tx": "https://api.blockcypher.com/v1/ltc/main",
+        "blockchair_ltc_tx": "https://api.blockchair.com/litecoin/stats",
+        "litecoinspace_ltc_tx": "https://litecoinspace.org/api/blocks/tip/height",
     }
+
     results: list[str] = []
-    async with aiohttp.ClientSession(headers=headers) as s:
-        for name, url in probes.items():
-            if _circuit_ok(name):
-                results.append(f"✅  {name}")
-                continue
-            # Circuit is open — probe to see if the API has recovered
-            try:
-                async with s.get(url, timeout=aiohttp.ClientTimeout(total=8)) as r:
-                    if r.status == 200:
-                        _circuit_success(name)
-                        results.append(f"♻️  {name}  ← recovered, circuit reset")
-                    else:
-                        results.append(f"⛔  {name}  (HTTP {r.status})")
-            except Exception as exc:
-                results.append(f"⛔  {name}  ({type(exc).__name__})")
-    print("🔍  API Health Monitor:\n  " + "\n  ".join(results))
+
+    try:
+        async with aiohttp.ClientSession(headers=headers) as session:
+            for name, url in probes.items():
+                if _circuit_ok(name):
+                    results.append(f"✅  {name}")
+                    continue
+
+                try:
+                    async with session.get(
+                        url,
+                        timeout=aiohttp.ClientTimeout(total=8),
+                    ) as response:
+                        if response.status == 200:
+                            _circuit_success(name)
+                            results.append(
+                                f"♻️  {name}  ← recovered, circuit reset"
+                            )
+                        else:
+                            results.append(
+                                f"⛔  {name}  (HTTP {response.status})"
+                            )
+                except Exception as exc:
+                    results.append(
+                        f"⛔  {name}  ({type(exc).__name__})"
+                    )
+    except Exception as exc:
+        results.append(
+            f"⛔ monitor ({type(exc).__name__})"
+        )
+
+    print(
+        "🔍  API Health Monitor:\n  "
+        + "\n  ".join(results)
+    )
 
 
 @api_health_monitor.before_loop
@@ -361,8 +1195,11 @@ async def _before_api_health_monitor():
 
 @api_health_monitor.error
 async def _api_health_monitor_error(exc: BaseException):
-    print(f"⚠️  api_health_monitor crashed: {exc!r} — restarting in 30 s")
+    print(
+        f"⚠️ api_health_monitor crashed: {exc!r}"
+    )
     await asyncio.sleep(30)
+
     if not api_health_monitor.is_running():
         api_health_monitor.restart()
 
@@ -1069,7 +1906,7 @@ async def slash_txh(i: discord.Interaction, currency: str, usdt_network: str = "
                     f"No USDT address saved for **{net_info['name']}**.\n"
                     f"Use `/setusdt` and pick **{net_info['name']}** to save one."))
                 return
-            txs = await _usdt_tx_history(addr, usdt_network, 7)
+            #txs = await _usdt_tx_history(addr, usdt_network, 7)
             e   = discord.Embed(
                 title=f"💵  USDT ({net_info['name']}) — Last 7 Transactions",
                 color=net_info["color"],
@@ -2345,5 +3182,25 @@ async def vouch_cmd(ctx, user: discord.Member = None, product: str = None,
 
 
 
-async def setup(self, bot: commands.Bot):
-    await bot.add_cog(Wallet(bot))
+async def setup(bot: commands.Bot):
+    """Load the wallet extension using discord.py's extension contract."""
+
+    await bot.add_cog(
+        Wallet(bot)
+    )
+
+    # These project helpers are synchronous.
+    register_module_commands(
+        bot,
+        globals(),
+    )
+
+    register_module_app_commands(
+        bot,
+        globals(),
+    )
+
+    if not api_health_monitor.is_running():
+        api_health_monitor.start()
+
+    print("✅ Wallet module loaded successfully.")

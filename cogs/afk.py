@@ -84,4 +84,4 @@ async def slash_afkremove(i: discord.Interaction):
 
 async def setup(bot: commands.Bot):
     await bot.add_cog(AFK(bot))
-    await register_module_app_commands(bot, globals())
+
