@@ -1,0 +1,80 @@
+{
+    "server": {
+        "name": "Blood Oath",
+        "description": "Discord server support knowledge base"
+    },
+    "general": {
+        "support": "For issues that cannot be resolved by the AI assistant, users should contact the server staff through a support ticket.",
+        "tickets": "Users can create a support ticket when they need assistance with an order, purchase, report, partnership, exchange, or other server-related issue."
+    },
+    "tickets": {
+        "buy": {
+            "name": "Purchase",
+            "description": "Use a purchase ticket when you want to buy a product or service.",
+            "instruction": "Create a purchase ticket and provide the product or service you want to purchase."
+        },
+        "support": {
+            "name": "Support",
+            "description": "Use a support ticket when you need help with an existing order or server-related issue.",
+            "instruction": "Describe the problem clearly and include relevant order information."
+        },
+        "report": {
+            "name": "Report",
+            "description": "Use a report ticket to report a user or an issue.",
+            "instruction": "Provide a clear description of what happened and include evidence when available."
+        },
+        "partner": {
+            "name": "Partnership",
+            "description": "Use a partnership ticket for collaboration or partnership enquiries.",
+            "instruction": "Provide information about your server, community, or proposed collaboration."
+        },
+        "exchange": {
+            "name": "Currency Exchange",
+            "description": "Use an exchange ticket when you want to exchange or convert supported currencies.",
+            "instruction": "Provide the currencies involved and the amount you want to exchange."
+        },
+        "idclaim": {
+            "name": "ID Claim Reward",
+            "description": "Use an ID claim ticket to claim an eligible ID reward or prize.",
+            "instruction": "Provide your ID or proof of eligibility and specify the reward you are claiming."
+        }
+    },
+    "payments": {
+        "general": "For payment-related problems, provide the transaction details and contact staff through a ticket if the issue cannot be resolved.",
+        "verification": "If a payment verification system is available, follow the verification instructions provided by the bot.",
+        "crypto": {
+            "ltc": "Litecoin payments use the Litecoin network.",
+            "sol": "Solana payments use the Solana network.",
+            "usdt": "USDT may be supported on configured networks. Users should verify the selected network before making a payment."
+        }
+    },
+    "ai": {
+        "support_assistant": {
+            "purpose": "Answer common server questions using this knowledge base.",
+            "limitations": [
+                "Do not invent server policies.",
+                "Do not invent prices.",
+                "Do not invent payment addresses.",
+                "Do not invent transaction information.",
+                "If information is unavailable, direct the user to staff."
+            ]
+        },
+        "moderation": {
+            "purpose": "Classify potentially problematic messages when AI moderation has been explicitly enabled by a server administrator.",
+            "automatic_actions": false,
+            "note": "AI classification does not automatically delete messages, mute users, kick users, or ban users."
+        },
+        "smart_ticket": {
+            "purpose": "Identify the likely ticket category from the user's request.",
+            "automatic_ticket_creation": false,
+            "categories": [
+                "buy",
+                "support",
+                "report",
+                "partner",
+                "exchange",
+                "idclaim"
+            ]
+        }
+    }
+}
