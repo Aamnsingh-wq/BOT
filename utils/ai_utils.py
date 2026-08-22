@@ -1,29 +1,14 @@
 """
 Local AI utilities for Blood Oath Discord Bot.
 
-No OpenAI API.
+Uses public Hugging Face models locally.
+
+No OpenAI.
 No API keys.
-No external AI API calls.
+No paid AI APIs.
 
-Models are downloaded from Hugging Face and run locally
-inside the Render environment.
-
-Architecture:
-
-    cogs/ai_support.py
-            |
-    cogs/ai_moderation.py
-            |
-    cogs/smart_ticket.py
-            |
-            v
-       utils/ai_utils.py
-            |
-            +---- Transformers
-            +---- PyTorch
-            |
-            v
-       Local Hugging Face models
+Models are downloaded automatically into the environment
+when they are first required.
 """
 
 from __future__ import annotations
@@ -34,26 +19,28 @@ import os
 from pathlib import Path
 from typing import Any
 
+
 # ============================================================================
-# CONFIGURATION
+# PATHS
 # ============================================================================
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 
 KNOWLEDGE_FILE = BASE_DIR / "ai" / "knowledge.json"
 
-# ---------------------------------------------------------------------------
-# Models
-# ---------------------------------------------------------------------------
-#
-# These are deliberately relatively small models because Render instances
-# usually have limited RAM.
-#
-# The models are downloaded automatically by Transformers on first use.
-#
-# No token/API key is required for these public Hugging Face models.
-# ---------------------------------------------------------------------------
 
+# ============================================================================
+# MODEL CONFIGURATION
+# ============================================================================
+
+# Small model suitable for CPU usage.
+SUPPORT_MODEL = os.getenv(
+    "AI_SUPPORT_MODEL",
+    "google/flan-t5-small",
+)
+
+# These remain lazy-loaded.
+# They are NOT loaded when /ask is used.
 MODERATION_MODEL = os.getenv(
     "AI_MODERATION_MODEL",
     "unitary/toxic-bert",
@@ -64,70 +51,73 @@ TICKET_MODEL = os.getenv(
     "facebook/bart-large-mnli",
 )
 
-SUPPORT_MODEL = os.getenv(
-    "AI_SUPPORT_MODEL",
-    "google/flan-t5-small",
-)
 
-# Maximum text sizes sent to models.
-MAX_INPUT_LENGTH = int(
-    os.getenv("AI_MAX_INPUT_LENGTH", "512")
-)
+# ============================================================================
+# PERFORMANCE SETTINGS
+# ============================================================================
 
-MAX_SUPPORT_CONTEXT = int(
-    os.getenv("AI_MAX_SUPPORT_CONTEXT", "3000")
-)
+MAX_INPUT_LENGTH = 384
 
-# Whether models should be loaded lazily.
-#
-# True is recommended for Render:
-# the bot starts without immediately loading every model into RAM.
-LAZY_LOAD = os.getenv(
-    "AI_LAZY_LOAD",
-    "true",
-).lower() in {"1", "true", "yes", "on"}
+MAX_SUPPORT_CONTEXT = 1800
+
+MAX_NEW_TOKENS = 80
+
+AI_TIMEOUT = int(
+    os.getenv("AI_TIMEOUT", "45")
+)
 
 
 # ============================================================================
-# OPTIONAL TRANSFORMERS IMPORT
+# TRANSFORMERS
 # ============================================================================
 
 try:
+
     import torch
+
     from transformers import (
-        AutoModelForSequenceClassification,
-        AutoModelForSeq2SeqLM,
         AutoTokenizer,
+        AutoModelForSeq2SeqLM,
+        AutoModelForSequenceClassification,
         pipeline,
     )
 
     TRANSFORMERS_AVAILABLE = True
 
 except ImportError as exc:
+
     torch = None
-    AutoModelForSequenceClassification = None
-    AutoModelForSeq2SeqLM = None
     AutoTokenizer = None
+    AutoModelForSeq2SeqLM = None
+    AutoModelForSequenceClassification = None
     pipeline = None
 
     TRANSFORMERS_AVAILABLE = False
 
     _TRANSFORMERS_IMPORT_ERROR = exc
 
+    print(
+        f"[AI] Transformers/PyTorch unavailable: {exc!r}"
+    )
+
 
 # ============================================================================
 # MODEL STATE
 # ============================================================================
 
-_moderation_pipeline = None
-_ticket_pipeline = None
-
 _support_tokenizer = None
 _support_model = None
 
-_model_lock = asyncio.Lock()
+_moderation_pipeline = None
+_ticket_pipeline = None
 
-_models_initialized = False
+_support_loading = False
+_moderation_loading = False
+_ticket_loading = False
+
+_support_lock = asyncio.Lock()
+_moderation_lock = asyncio.Lock()
+_ticket_lock = asyncio.Lock()
 
 
 # ============================================================================
@@ -140,8 +130,6 @@ _knowledge_cache: dict[str, Any] | None = None
 def load_knowledge() -> dict[str, Any]:
     """
     Load ai/knowledge.json.
-
-    The file is cached after the first successful load.
     """
 
     global _knowledge_cache
@@ -150,53 +138,64 @@ def load_knowledge() -> dict[str, Any]:
         return _knowledge_cache
 
     if not KNOWLEDGE_FILE.exists():
+
         print(
-            f"[AI] Knowledge base not found: {KNOWLEDGE_FILE}"
+            f"[AI] Knowledge file not found: "
+            f"{KNOWLEDGE_FILE}"
         )
 
         _knowledge_cache = {}
+
         return _knowledge_cache
 
     try:
+
         with KNOWLEDGE_FILE.open(
             "r",
             encoding="utf-8",
-        ) as f:
-            data = json.load(f)
+        ) as file:
+
+            data = json.load(file)
 
         if not isinstance(data, dict):
-            print("[AI] knowledge.json must contain a JSON object.")
+
+            print(
+                "[AI] knowledge.json must contain a JSON object."
+            )
+
             _knowledge_cache = {}
+
             return _knowledge_cache
 
         _knowledge_cache = data
 
         print(
-            f"[AI] Knowledge base loaded: {KNOWLEDGE_FILE}"
+            f"[AI] Knowledge base loaded: "
+            f"{KNOWLEDGE_FILE}"
         )
 
         return _knowledge_cache
 
     except Exception as exc:
+
         print(
-            f"[AI] Failed to load knowledge.json: {exc!r}"
+            f"[AI] Failed to load knowledge.json: "
+            f"{exc!r}"
         )
 
         _knowledge_cache = {}
+
         return _knowledge_cache
 
 
 # ============================================================================
-# KNOWLEDGE BASE TEXT
+# KNOWLEDGE FLATTENING
 # ============================================================================
 
 def _flatten_knowledge(
     data: Any,
     prefix: str = "",
 ) -> list[str]:
-    """
-    Convert nested knowledge.json data into readable text.
-    """
 
     lines: list[str] = []
 
@@ -246,8 +245,31 @@ def _flatten_knowledge(
 
 
 def knowledge_text() -> str:
+
+    data = load_knowledge()
+
+    if not data:
+        return ""
+
+    return "\n".join(
+        _flatten_knowledge(data)
+    )
+
+
+# ============================================================================
+# RELEVANT KNOWLEDGE
+# ============================================================================
+
+def _find_relevant_knowledge(
+    question: str,
+    limit: int = 8,
+) -> str:
     """
-    Return the knowledge base as plain text.
+    Find knowledge entries that are likely relevant
+    to the user's question.
+
+    This prevents the entire knowledge base from being
+    passed to FLAN-T5 every time.
     """
 
     data = load_knowledge()
@@ -257,32 +279,78 @@ def knowledge_text() -> str:
 
     lines = _flatten_knowledge(data)
 
-    return "\n".join(lines)
+    if not lines:
+        return ""
+
+    question_words = {
+        word.lower().strip(
+            ".,!?;:()[]{}<>\"'"
+        )
+        for word in question.split()
+        if len(word) >= 3
+    }
+
+    scored: list[tuple[int, str]] = []
+
+    for line in lines:
+
+        line_lower = line.lower()
+
+        score = 0
+
+        for word in question_words:
+
+            if word in line_lower:
+                score += 1
+
+        if score > 0:
+
+            scored.append(
+                (score, line)
+            )
+
+    scored.sort(
+        key=lambda item: item[0],
+        reverse=True,
+    )
+
+    if scored:
+
+        selected = [
+            line
+            for _, line in scored[:limit]
+        ]
+
+        return "\n".join(selected)
+
+    # If nothing matched, return a small part of the KB.
+    return "\n".join(
+        lines[:limit]
+    )
 
 
 # ============================================================================
-# AI AVAILABILITY
+# AI STATUS
 # ============================================================================
 
 def ai_available() -> bool:
     """
-    Return whether the local AI dependencies are installed.
+    Check whether local AI dependencies are installed.
     """
 
     return TRANSFORMERS_AVAILABLE
 
 
 def get_ai_status() -> dict[str, Any]:
-    """
-    Return useful AI status information.
-    """
 
     return {
         "available": TRANSFORMERS_AVAILABLE,
-        "models_initialized": _models_initialized,
+        "support_model": SUPPORT_MODEL,
         "moderation_model": MODERATION_MODEL,
         "ticket_model": TICKET_MODEL,
-        "support_model": SUPPORT_MODEL,
+        "support_loaded": _support_model is not None,
+        "moderation_loaded": _moderation_pipeline is not None,
+        "ticket_loaded": _ticket_pipeline is not None,
         "knowledge_file": str(KNOWLEDGE_FILE),
         "knowledge_exists": KNOWLEDGE_FILE.exists(),
     }
@@ -292,57 +360,460 @@ def get_ai_status() -> dict[str, Any]:
 # DEVICE
 # ============================================================================
 
-def _get_device() -> int:
-    """
-    Get the Transformers pipeline device.
-
-    - GPU -> 0
-    - CPU -> -1
-
-    Render will normally use CPU unless a GPU instance is configured.
-    """
+def _get_device():
 
     if torch is None:
-        return -1
+        return "cpu"
 
     try:
+
         if torch.cuda.is_available():
-            return 0
+
+            return "cuda"
+
     except Exception:
+
         pass
 
-    return -1
+    return "cpu"
 
 
 # ============================================================================
-# MODEL LOADING
+# SUPPORT MODEL
 # ============================================================================
 
-def _load_moderation_model():
-    """
-    Load the toxicity classification model.
-    """
+def _load_support_model_sync():
+
+    global _support_tokenizer
+    global _support_model
+    global _support_loading
+
+    if (
+        _support_tokenizer is not None
+        and _support_model is not None
+    ):
+
+        return (
+            _support_tokenizer,
+            _support_model,
+        )
+
+    if not TRANSFORMERS_AVAILABLE:
+
+        return None, None
+
+    if _support_loading:
+
+        return None, None
+
+    _support_loading = True
+
+    try:
+
+        print(
+            "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+        )
+
+        print(
+            f"[AI] Downloading/loading support model: "
+            f"{SUPPORT_MODEL}"
+        )
+
+        print(
+            "[AI] This may take some time on first use."
+        )
+
+        tokenizer = AutoTokenizer.from_pretrained(
+            SUPPORT_MODEL,
+        )
+
+        model = AutoModelForSeq2SeqLM.from_pretrained(
+            SUPPORT_MODEL,
+        )
+
+        device = _get_device()
+
+        if device == "cuda":
+
+            model = model.to("cuda")
+
+        model.eval()
+
+        _support_tokenizer = tokenizer
+        _support_model = model
+
+        print(
+            "[AI] Support model ready."
+        )
+
+        print(
+            "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+        )
+
+        return (
+            _support_tokenizer,
+            _support_model,
+        )
+
+    except Exception as exc:
+
+        print(
+            f"[AI] Support model loading failed: "
+            f"{exc!r}"
+        )
+
+        return None, None
+
+    finally:
+
+        _support_loading = False
+
+
+async def _get_support_model():
+
+    global _support_tokenizer
+    global _support_model
+
+    if (
+        _support_tokenizer is not None
+        and _support_model is not None
+    ):
+
+        return (
+            _support_tokenizer,
+            _support_model,
+        )
+
+    async with _support_lock:
+
+        if (
+            _support_tokenizer is not None
+            and _support_model is not None
+        ):
+
+            return (
+                _support_tokenizer,
+                _support_model,
+            )
+
+        return await asyncio.to_thread(
+            _load_support_model_sync
+        )
+
+
+# ============================================================================
+# SUPPORT GENERATION
+# ============================================================================
+
+def _generate_support_answer_sync(
+    prompt: str,
+) -> str | None:
+
+    tokenizer = _support_tokenizer
+    model = _support_model
+
+    if tokenizer is None or model is None:
+
+        return None
+
+    try:
+
+        inputs = tokenizer(
+            prompt,
+            return_tensors="pt",
+            truncation=True,
+            max_length=MAX_INPUT_LENGTH,
+        )
+
+        device = next(
+            model.parameters()
+        ).device
+
+        inputs = {
+            key: value.to(device)
+            for key, value in inputs.items()
+        }
+
+        with torch.inference_mode():
+
+            output = model.generate(
+                **inputs,
+
+                max_new_tokens=MAX_NEW_TOKENS,
+
+                do_sample=False,
+
+                num_beams=1,
+
+                early_stopping=True,
+
+                use_cache=True,
+            )
+
+        answer = tokenizer.decode(
+            output[0],
+            skip_special_tokens=True,
+        )
+
+        return answer.strip()
+
+    except Exception as exc:
+
+        print(
+            f"[AI] Support generation error: "
+            f"{exc!r}"
+        )
+
+        return None
+
+
+# ============================================================================
+# ASK AI
+# ============================================================================
+
+async def ask_ai(
+    question: str,
+    *,
+    context: str = "",
+    user_name: str | None = None,
+) -> str:
+
+    if not question or not question.strip():
+
+        return (
+            "Please tell me what you need help with."
+        )
+
+    if not TRANSFORMERS_AVAILABLE:
+
+        return (
+            "The local AI system is not available. "
+            "Please contact server staff."
+        )
+
+    question = question.strip()
+
+    question = question[
+        :MAX_INPUT_LENGTH
+    ]
+
+    print(
+        f"[AI] Processing question: "
+        f"{question[:100]!r}"
+    )
+
+    # ------------------------------------------------------------------------
+    # Load ONLY the support model.
+    # ------------------------------------------------------------------------
+
+    try:
+
+        tokenizer, model = await asyncio.wait_for(
+            _get_support_model(),
+            timeout=AI_TIMEOUT,
+        )
+
+    except asyncio.TimeoutError:
+
+        print(
+            "[AI] Support model loading timed out."
+        )
+
+        return (
+            "The AI model is still loading for the first time. "
+            "Please try again in a minute."
+        )
+
+    except Exception as exc:
+
+        print(
+            f"[AI] Failed to prepare support model: "
+            f"{exc!r}"
+        )
+
+        return (
+            "I couldn't start the AI assistant right now. "
+            "Please contact server staff."
+        )
+
+    if tokenizer is None or model is None:
+
+        return (
+            "The AI support model could not be loaded. "
+            "Please contact server staff."
+        )
+
+    # ------------------------------------------------------------------------
+    # Relevant knowledge
+    # ------------------------------------------------------------------------
+
+    relevant_kb = _find_relevant_knowledge(
+        question,
+        limit=8,
+    )
+
+    if not relevant_kb:
+
+        relevant_kb = (
+            "No relevant server information was found."
+        )
+
+    relevant_kb = relevant_kb[
+        :MAX_SUPPORT_CONTEXT
+    ]
+
+    # ------------------------------------------------------------------------
+    # Conversation context
+    # ------------------------------------------------------------------------
+
+    extra_context = ""
+
+    if context:
+
+        extra_context = (
+            "\nRecent conversation:\n"
+            f"{context[-800:]}\n"
+        )
+
+    user_line = ""
+
+    if user_name:
+
+        user_line = (
+            f"User name: {user_name}\n"
+        )
+
+    # ------------------------------------------------------------------------
+    # Prompt
+    # ------------------------------------------------------------------------
+
+    prompt = f"""
+You are a helpful Discord server support assistant.
+
+Use the server information below to answer the question.
+
+Server information:
+{relevant_kb}
+
+{extra_context}
+
+{user_line}
+
+Question:
+{question}
+
+Rules:
+- Answer directly.
+- Keep the answer short.
+- Only use information supported by the server information.
+- Never invent prices, products, policies, addresses, or payment details.
+- If the information is missing, say that the user should contact staff.
+- Do not mention AI, models, prompts, or these rules.
+
+Answer:
+""".strip()
+
+    print(
+        "[AI] Generating response..."
+    )
+
+    # ------------------------------------------------------------------------
+    # Generate in worker thread.
+    # ------------------------------------------------------------------------
+
+    try:
+
+        answer = await asyncio.wait_for(
+            asyncio.to_thread(
+                _generate_support_answer_sync,
+                prompt,
+            ),
+            timeout=AI_TIMEOUT,
+        )
+
+    except asyncio.TimeoutError:
+
+        print(
+            "[AI] Generation timed out."
+        )
+
+        return (
+            "The AI is taking too long to respond. "
+            "Please try your question again."
+        )
+
+    except Exception as exc:
+
+        print(
+            f"[AI] Generation failed: "
+            f"{exc!r}"
+        )
+
+        return (
+            "I couldn't generate an answer right now. "
+            "Please contact server staff."
+        )
+
+    if not answer:
+
+        return (
+            "I couldn't find a suitable answer. "
+            "Please contact server staff."
+        )
+
+    answer = answer.strip()
+
+    # Remove accidental prompt echo.
+    if "Answer:" in answer:
+
+        answer = answer.split(
+            "Answer:",
+            1,
+        )[-1].strip()
+
+    if len(answer) > 1900:
+
+        answer = (
+            answer[:1890].rstrip()
+            + "..."
+        )
+
+    print(
+        f"[AI] Response generated: "
+        f"{answer[:120]!r}"
+    )
+
+    return answer
+
+
+# ============================================================================
+# MODERATION
+# ============================================================================
+
+def _load_moderation_model_sync():
 
     global _moderation_pipeline
 
     if _moderation_pipeline is not None:
+
         return _moderation_pipeline
 
     if not TRANSFORMERS_AVAILABLE:
+
         return None
 
-    print(
-        f"[AI] Loading moderation model: "
-        f"{MODERATION_MODEL}"
-    )
-
     try:
+
+        print(
+            f"[AI] Loading moderation model: "
+            f"{MODERATION_MODEL}"
+        )
 
         _moderation_pipeline = pipeline(
             "text-classification",
             model=MODERATION_MODEL,
             tokenizer=MODERATION_MODEL,
-            device=_get_device(),
+            device=0 if _get_device() == "cuda" else -1,
         )
 
         print(
@@ -354,205 +825,17 @@ def _load_moderation_model():
     except Exception as exc:
 
         print(
-            f"[AI] Failed to load moderation model: "
+            f"[AI] Moderation model error: "
             f"{exc!r}"
         )
 
         return None
 
-
-def _load_ticket_model():
-    """
-    Load the zero-shot ticket classification model.
-    """
-
-    global _ticket_pipeline
-
-    if _ticket_pipeline is not None:
-        return _ticket_pipeline
-
-    if not TRANSFORMERS_AVAILABLE:
-        return None
-
-    print(
-        f"[AI] Loading ticket model: "
-        f"{TICKET_MODEL}"
-    )
-
-    try:
-
-        _ticket_pipeline = pipeline(
-            "zero-shot-classification",
-            model=TICKET_MODEL,
-            device=_get_device(),
-        )
-
-        print(
-            "[AI] Ticket model loaded."
-        )
-
-        return _ticket_pipeline
-
-    except Exception as exc:
-
-        print(
-            f"[AI] Failed to load ticket model: "
-            f"{exc!r}"
-        )
-
-        return None
-
-
-def _load_support_model():
-    """
-    Load the local support model.
-    """
-
-    global _support_tokenizer
-    global _support_model
-
-    if (
-        _support_tokenizer is not None
-        and _support_model is not None
-    ):
-        return (
-            _support_tokenizer,
-            _support_model,
-        )
-
-    if not TRANSFORMERS_AVAILABLE:
-        return None, None
-
-    print(
-        f"[AI] Loading support model: "
-        f"{SUPPORT_MODEL}"
-    )
-
-    try:
-
-        _support_tokenizer = AutoTokenizer.from_pretrained(
-            SUPPORT_MODEL
-        )
-
-        _support_model = AutoModelForSeq2SeqLM.from_pretrained(
-            SUPPORT_MODEL
-        )
-
-        if torch is not None and torch.cuda.is_available():
-
-            _support_model = _support_model.to("cuda")
-
-        _support_model.eval()
-
-        print(
-            "[AI] Support model loaded."
-        )
-
-        return (
-            _support_tokenizer,
-            _support_model,
-        )
-
-    except Exception as exc:
-
-        print(
-            f"[AI] Failed to load support model: "
-            f"{exc!r}"
-        )
-
-        _support_tokenizer = None
-        _support_model = None
-
-        return None, None
-
-
-# ============================================================================
-# INITIALIZE MODELS
-# ============================================================================
-
-async def initialize_ai() -> bool:
-    """
-    Initialize AI models.
-
-    This runs model loading in a worker thread so the Discord event loop
-    is not blocked while Hugging Face downloads/models are initialized.
-    """
-
-    global _models_initialized
-
-    if _models_initialized:
-        return True
-
-    if not TRANSFORMERS_AVAILABLE:
-
-        print(
-            "[AI] Transformers/PyTorch are not installed."
-        )
-
-        return False
-
-    async with _model_lock:
-
-        if _models_initialized:
-            return True
-
-        print(
-            "[AI] Initializing local AI models..."
-        )
-
-        try:
-
-            await asyncio.to_thread(
-                _load_moderation_model
-            )
-
-            await asyncio.to_thread(
-                _load_ticket_model
-            )
-
-            await asyncio.to_thread(
-                _load_support_model
-            )
-
-            _models_initialized = True
-
-            print(
-                "[AI] Local AI initialization complete."
-            )
-
-            return True
-
-        except Exception as exc:
-
-            print(
-                f"[AI] Initialization error: {exc!r}"
-            )
-
-            return False
-
-
-# ============================================================================
-# MODERATION
-# ============================================================================
 
 async def moderate_message(
     text: str,
     threshold: float = 0.80,
 ) -> dict[str, Any]:
-    """
-    Classify a message for toxic content.
-
-    IMPORTANT:
-    This function ONLY classifies the message.
-
-    It does NOT:
-        - delete messages
-        - timeout users
-        - kick users
-        - ban users
-
-    The server owner/admin decides what to do with the result.
-    """
 
     if not text or not text.strip():
 
@@ -572,9 +855,11 @@ async def moderate_message(
             "available": False,
         }
 
-    model = await asyncio.to_thread(
-        _load_moderation_model
-    )
+    async with _moderation_lock:
+
+        model = await asyncio.to_thread(
+            _load_moderation_model_sync
+        )
 
     if model is None:
 
@@ -585,17 +870,15 @@ async def moderate_message(
             "available": False,
         }
 
-    text = text[:MAX_INPUT_LENGTH]
-
     try:
 
-        results = await asyncio.to_thread(
+        result = await asyncio.to_thread(
             model,
-            text,
+            text[:MAX_INPUT_LENGTH],
             truncation=True,
         )
 
-        if not results:
+        if not result:
 
             return {
                 "flagged": False,
@@ -604,23 +887,27 @@ async def moderate_message(
                 "available": True,
             }
 
-        result = results[0]
+        item = result[0]
 
         label = str(
-            result.get("label", "unknown")
+            item.get(
+                "label",
+                "unknown",
+            )
         )
 
         score = float(
-            result.get("score", 0.0)
-        )
-
-        flagged = (
-            label.lower() == "toxic"
-            and score >= threshold
+            item.get(
+                "score",
+                0.0,
+            )
         )
 
         return {
-            "flagged": flagged,
+            "flagged": (
+                label.lower() == "toxic"
+                and score >= threshold
+            ),
             "label": label,
             "score": score,
             "available": True,
@@ -629,7 +916,8 @@ async def moderate_message(
     except Exception as exc:
 
         print(
-            f"[AI] Moderation error: {exc!r}"
+            f"[AI] Moderation error: "
+            f"{exc!r}"
         )
 
         return {
@@ -642,7 +930,7 @@ async def moderate_message(
 
 
 # ============================================================================
-# SMART TICKET CLASSIFICATION
+# SMART TICKET
 # ============================================================================
 
 TICKET_CATEGORIES = [
@@ -656,39 +944,75 @@ TICKET_CATEGORIES = [
 
 
 TICKET_CATEGORY_DESCRIPTIONS = {
-    "buy": (
-        "The user wants to purchase a product or service."
-    ),
-    "support": (
-        "The user needs help with an existing order, "
-        "purchase, or server-related problem."
-    ),
-    "report": (
-        "The user wants to report a user, incident, "
-        "problem, or rule violation."
-    ),
-    "partner": (
-        "The user is asking about a partnership, "
-        "collaboration, or community collaboration."
-    ),
-    "exchange": (
-        "The user wants to exchange, convert, or swap currencies."
-    ),
-    "idclaim": (
-        "The user wants to claim an ID reward, prize, "
-        "or eligibility-based reward."
-    ),
+
+    "buy":
+        "The user wants to purchase a product or service.",
+
+    "support":
+        "The user needs help with an existing order or problem.",
+
+    "report":
+        "The user wants to report an incident or rule violation.",
+
+    "partner":
+        "The user wants to discuss a partnership or collaboration.",
+
+    "exchange":
+        "The user wants to exchange or convert currencies.",
+
+    "idclaim":
+        "The user wants to claim an ID reward or prize.",
 }
+
+
+def _load_ticket_model_sync():
+
+    global _ticket_pipeline
+
+    if _ticket_pipeline is not None:
+
+        return _ticket_pipeline
+
+    if not TRANSFORMERS_AVAILABLE:
+
+        return None
+
+    try:
+
+        print(
+            f"[AI] Loading ticket model: "
+            f"{TICKET_MODEL}"
+        )
+
+        _ticket_pipeline = pipeline(
+            "zero-shot-classification",
+            model=TICKET_MODEL,
+            device=(
+                0
+                if _get_device() == "cuda"
+                else -1
+            ),
+        )
+
+        print(
+            "[AI] Ticket model loaded."
+        )
+
+        return _ticket_pipeline
+
+    except Exception as exc:
+
+        print(
+            f"[AI] Ticket model error: "
+            f"{exc!r}"
+        )
+
+        return None
 
 
 async def classify_ticket(
     text: str,
 ) -> dict[str, Any]:
-    """
-    Determine the most likely ticket category.
-
-    This does NOT automatically create a ticket.
-    """
 
     if not text or not text.strip():
 
@@ -706,9 +1030,11 @@ async def classify_ticket(
             "available": False,
         }
 
-    model = await asyncio.to_thread(
-        _load_ticket_model
-    )
+    async with _ticket_lock:
+
+        model = await asyncio.to_thread(
+            _load_ticket_model_sync
+        )
 
     if model is None:
 
@@ -718,35 +1044,30 @@ async def classify_ticket(
             "available": False,
         }
 
-    text = text[:MAX_INPUT_LENGTH]
-
-    labels = [
-        TICKET_CATEGORY_DESCRIPTIONS[
-            category
-        ]
-        for category in TICKET_CATEGORIES
-    ]
+    labels = list(
+        TICKET_CATEGORY_DESCRIPTIONS.values()
+    )
 
     try:
 
         result = await asyncio.to_thread(
             model,
-            text,
+            text[:MAX_INPUT_LENGTH],
             candidate_labels=labels,
             multi_label=False,
         )
 
-        result_labels = result.get(
+        labels_result = result.get(
             "labels",
             [],
         )
 
-        result_scores = result.get(
+        scores = result.get(
             "scores",
             [],
         )
 
-        if not result_labels:
+        if not labels_result:
 
             return {
                 "category": "support",
@@ -754,11 +1075,11 @@ async def classify_ticket(
                 "available": True,
             }
 
-        best_description = result_labels[0]
+        best = labels_result[0]
 
         confidence = (
-            float(result_scores[0])
-            if result_scores
+            float(scores[0])
+            if scores
             else 0.0
         )
 
@@ -768,7 +1089,7 @@ async def classify_ticket(
             TICKET_CATEGORY_DESCRIPTIONS.items()
         ):
 
-            if description == best_description:
+            if description == best:
 
                 category = key
                 break
@@ -795,211 +1116,13 @@ async def classify_ticket(
 
 
 # ============================================================================
-# LOCAL SUPPORT MODEL
-# ============================================================================
-
-def _generate_support_answer_sync(
-    prompt: str,
-) -> str | None:
-    """
-    Synchronous local text generation.
-    """
-
-    tokenizer, model = _load_support_model()
-
-    if tokenizer is None or model is None:
-        return None
-
-    try:
-
-        inputs = tokenizer(
-            prompt,
-            return_tensors="pt",
-            truncation=True,
-            max_length=MAX_INPUT_LENGTH,
-        )
-
-        if torch is not None:
-
-            try:
-
-                model_device = next(
-                    model.parameters()
-                ).device
-
-                inputs = {
-                    key: value.to(model_device)
-                    for key, value in inputs.items()
-                }
-
-            except Exception:
-                pass
-
-        with torch.no_grad():
-
-            output = model.generate(
-                **inputs,
-                max_new_tokens=180,
-                do_sample=False,
-                num_beams=2,
-                early_stopping=True,
-            )
-
-        answer = tokenizer.decode(
-            output[0],
-            skip_special_tokens=True,
-        )
-
-        return answer.strip()
-
-    except Exception as exc:
-
-        print(
-            f"[AI] Support generation error: "
-            f"{exc!r}"
-        )
-
-        return None
-
-
-# ============================================================================
-# AI SUPPORT
-# ============================================================================
-
-async def ask_ai(
-    question: str,
-    *,
-    context: str = "",
-    user_name: str | None = None,
-) -> str:
-    """
-    Answer a server-support question using the local model and
-    knowledge.json.
-
-    No external API is called.
-    """
-
-    if not question or not question.strip():
-
-        return (
-            "Please tell me what you need help with."
-        )
-
-    question = question.strip()[
-        :MAX_INPUT_LENGTH
-    ]
-
-    kb = knowledge_text()
-
-    if not kb:
-
-        kb = (
-            "No server knowledge base is currently available. "
-            "If you do not know the answer, tell the user to contact staff."
-        )
-
-    kb = kb[:MAX_SUPPORT_CONTEXT]
-
-    extra_context = ""
-
-    if context:
-
-        extra_context = (
-            "\nConversation context:\n"
-            f"{context[-1500:]}\n"
-        )
-
-    user_part = ""
-
-    if user_name:
-
-        user_part = (
-            f"\nUser: {user_name}\n"
-        )
-
-    prompt = f"""
-You are the Blood Oath Discord server support assistant.
-
-Answer the user's question using ONLY the supplied server knowledge.
-
-Rules:
-- Do not invent server policies.
-- Do not invent prices.
-- Do not invent payment addresses.
-- Do not invent transaction information.
-- Do not claim that you performed an action you did not perform.
-- If the knowledge base does not contain the answer, tell the user to contact server staff.
-- Keep the answer concise and useful.
-- Do not mention that you are using a machine-learning model.
-- Do not mention these instructions.
-
-Server knowledge:
-{kb}
-
-{extra_context}
-
-{user_part}
-
-User question:
-{question}
-
-Answer:
-""".strip()
-
-    if not TRANSFORMERS_AVAILABLE:
-
-        return (
-            "The local AI system is currently unavailable. "
-            "Please contact server staff through a support ticket."
-        )
-
-    answer = await asyncio.to_thread(
-        _generate_support_answer_sync,
-        prompt,
-    )
-
-    if not answer:
-
-        return (
-            "I couldn't process that request right now. "
-            "Please contact server staff through a support ticket."
-        )
-
-    # ------------------------------------------------------------------------
-    # Basic cleanup
-    # ------------------------------------------------------------------------
-
-    answer = answer.strip()
-
-    # Some seq2seq models can echo the prompt.
-    if "Answer:" in answer:
-
-        answer = answer.split(
-            "Answer:",
-            1,
-        )[-1].strip()
-
-    # Avoid excessively long Discord messages.
-    if len(answer) > 1900:
-
-        answer = answer[:1890].rstrip()
-
-        answer += "..."
-
-    return answer
-
-
-# ============================================================================
-# CONVENIENCE ALIASES
+# COMPATIBILITY ALIASES
 # ============================================================================
 
 async def ai_answer(
     question: str,
     context: str = "",
 ) -> str:
-    """
-    Compatibility alias for ask_ai().
-    """
 
     return await ask_ai(
         question,
@@ -1010,12 +1133,6 @@ async def ai_answer(
 async def ticket_category(
     text: str,
 ) -> str:
-    """
-    Return only the ticket category.
-
-    Useful for cogs that expect a string instead of
-    the complete classification dictionary.
-    """
 
     result = await classify_ticket(text)
 
@@ -1029,39 +1146,79 @@ async def ticket_category(
 # STARTUP INFORMATION
 # ============================================================================
 
-def print_ai_info() -> None:
-    """
-    Print AI configuration without exposing secrets.
-    """
+def print_ai_info():
 
     print(
         "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
     )
+
     print(
         "[AI] Local Hugging Face AI"
     )
+
     print(
-        f"[AI] Available: {TRANSFORMERS_AVAILABLE}"
+        f"[AI] Transformers available: "
+        f"{TRANSFORMERS_AVAILABLE}"
     )
+
     print(
-        f"[AI] Moderation: {MODERATION_MODEL}"
+        f"[AI] Support model: "
+        f"{SUPPORT_MODEL}"
     )
+
     print(
-        f"[AI] Ticket: {TICKET_MODEL}"
+        f"[AI] Moderation model: "
+        f"{MODERATION_MODEL}"
     )
+
     print(
-        f"[AI] Support: {SUPPORT_MODEL}"
+        f"[AI] Ticket model: "
+        f"{TICKET_MODEL}"
     )
+
     print(
-        f"[AI] Knowledge: {KNOWLEDGE_FILE}"
+        f"[AI] Knowledge file: "
+        f"{KNOWLEDGE_FILE}"
     )
+
     print(
         f"[AI] Knowledge exists: "
         f"{KNOWLEDGE_FILE.exists()}"
     )
+
     print(
         "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
     )
+
+
+# ============================================================================
+# INITIALIZATION
+# ============================================================================
+
+async def initialize_ai() -> bool:
+    """
+    Compatibility function.
+
+    IMPORTANT:
+    We intentionally DO NOT load all AI models here.
+
+    Models are loaded only when their feature is actually used.
+    """
+
+    if not TRANSFORMERS_AVAILABLE:
+
+        print(
+            "[AI] Local AI dependencies are unavailable."
+        )
+
+        return False
+
+    print(
+        "[AI] Local AI ready. "
+        "Models will load when needed."
+    )
+
+    return True
 
 
 # ============================================================================
