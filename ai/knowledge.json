@@ -1,80 +1,91 @@
 {
     "server": {
         "name": "Blood Oath",
-        "description": "Discord server support knowledge base"
-    },
-    "general": {
-        "support": "For issues that cannot be resolved by the AI assistant, users should contact the server staff through a support ticket.",
-        "tickets": "Users can create a support ticket when they need assistance with an order, purchase, report, partnership, exchange, or other server-related issue."
+        "description": "Discord community and service server.",
+        "support": "For problems that the AI cannot answer, users should contact the server staff."
     },
     "tickets": {
-        "buy": {
+        "purchase": {
             "name": "Purchase",
-            "description": "Use a purchase ticket when you want to buy a product or service.",
-            "instruction": "Create a purchase ticket and provide the product or service you want to purchase."
+            "description": "For users who want to purchase a product or service.",
+            "example": "I want to buy a product."
         },
         "support": {
             "name": "Support",
-            "description": "Use a support ticket when you need help with an existing order or server-related issue.",
-            "instruction": "Describe the problem clearly and include relevant order information."
+            "description": "For problems with an existing order, account, bot, or service.",
+            "example": "I have a problem with my order."
         },
         "report": {
             "name": "Report",
-            "description": "Use a report ticket to report a user or an issue.",
-            "instruction": "Provide a clear description of what happened and include evidence when available."
+            "description": "For reporting a user, issue, abuse, or rule violation.",
+            "example": "I want to report a user."
         },
-        "partner": {
+        "partnership": {
             "name": "Partnership",
-            "description": "Use a partnership ticket for collaboration or partnership enquiries.",
-            "instruction": "Provide information about your server, community, or proposed collaboration."
+            "description": "For partnership, collaboration, advertising, or community enquiries.",
+            "example": "I want to discuss a partnership."
         },
         "exchange": {
-            "name": "Currency Exchange",
-            "description": "Use an exchange ticket when you want to exchange or convert supported currencies.",
-            "instruction": "Provide the currencies involved and the amount you want to exchange."
+            "name": "Exchange",
+            "description": "For currency or cryptocurrency exchange requests.",
+            "example": "I want to exchange USDT for LTC."
         },
         "idclaim": {
-            "name": "ID Claim Reward",
-            "description": "Use an ID claim ticket to claim an eligible ID reward or prize.",
-            "instruction": "Provide your ID or proof of eligibility and specify the reward you are claiming."
+            "name": "ID Claim",
+            "description": "For claiming ID-related rewards or prizes.",
+            "example": "I want to claim my ID reward."
         }
     },
-    "payments": {
-        "general": "For payment-related problems, provide the transaction details and contact staff through a ticket if the issue cannot be resolved.",
-        "verification": "If a payment verification system is available, follow the verification instructions provided by the bot.",
-        "crypto": {
-            "ltc": "Litecoin payments use the Litecoin network.",
-            "sol": "Solana payments use the Solana network.",
-            "usdt": "USDT may be supported on configured networks. Users should verify the selected network before making a payment."
-        }
-    },
-    "ai": {
-        "support_assistant": {
-            "purpose": "Answer common server questions using this knowledge base.",
-            "limitations": [
-                "Do not invent server policies.",
-                "Do not invent prices.",
-                "Do not invent payment addresses.",
-                "Do not invent transaction information.",
-                "If information is unavailable, direct the user to staff."
-            ]
+    "commands": {
+        "ticket": {
+            "command": ",ticket",
+            "description": "Use the server ticket system to request support."
         },
-        "moderation": {
-            "purpose": "Classify potentially problematic messages when AI moderation has been explicitly enabled by a server administrator.",
-            "automatic_actions": false,
-            "note": "AI classification does not automatically delete messages, mute users, kick users, or ban users."
+        "ai_support": {
+            "command": ",aihelp <question>",
+            "description": "Ask the AI Support Assistant a question."
+        },
+        "ai_moderation": {
+            "command": ",aimodcheck <message>",
+            "description": "Ask the AI to analyze a message for moderation purposes."
         },
         "smart_ticket": {
-            "purpose": "Identify the likely ticket category from the user's request.",
-            "automatic_ticket_creation": false,
-            "categories": [
-                "buy",
-                "support",
-                "report",
-                "partner",
-                "exchange",
-                "idclaim"
-            ]
+            "command": ",route-ticket <description>",
+            "description": "Ask the AI to identify the most appropriate ticket category."
         }
+    },
+    "ai_features": {
+        "support": {
+            "enabled_by_admin": true,
+            "automatic_actions": false,
+            "description": "Answers common support questions using the server knowledge base."
+        },
+        "moderation": {
+            "enabled_by_admin": true,
+            "automatic_actions": false,
+            "description": "Analyzes messages and provides a moderation recommendation. It does not automatically punish users."
+        },
+        "smart_ticket": {
+            "enabled_by_admin": true,
+            "automatic_actions": false,
+            "description": "Analyzes a ticket description and recommends a ticket category."
+        }
+    },
+    "moderation": {
+        "categories": [
+            "SAFE",
+            "MILD",
+            "TOXIC",
+            "HARASSMENT",
+            "HATEFUL",
+            "SEXUAL",
+            "THREAT"
+        ],
+        "important": "AI moderation is only a recommendation. Human moderators make the final decision."
+    },
+    "general": {
+        "unknown_question": "If the information is not available, tell the user that you do not know and recommend contacting staff.",
+        "staff_escalation": "Users should contact a staff member when human assistance is required.",
+        "do_not_invent": "Never invent server policies, prices, products, commands, or rules."
     }
 }
